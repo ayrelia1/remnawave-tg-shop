@@ -14,6 +14,7 @@ from bot.utils.config_link import prepare_config_links
 from db.models import User, Subscription
 
 from config.settings import Settings
+from .referral_service import get_payment_referral
 from .panel_api_service import (
     PanelApiService,
     extract_panel_user_ref,
@@ -683,7 +684,10 @@ class SubscriptionService:
                 )
                 promo_code_id_from_payment = None
 
-        final_end_date = start_date + timedelta(days=duration_days_total)
+        referral = await get_payment_referral(session, settings, db_user, months_int, payment_db_id)
+        referee_days = referral.referee_days if referral else 0
+        base_end_date = start_date + timedelta(days=duration_days_total)
+        final_end_date = base_end_date + timedelta(days=referee_days)
         await subscription_dal.deactivate_other_active_subscriptions(
             session, panel_user_uuid, panel_sub_link_id
         )
@@ -709,6 +713,9 @@ class SubscriptionService:
             "auto_renew_enabled": auto_renew_should_enable,
             "hwid_device_limit": effective_device_limit,
         }
+        if referee_days:
+            # Keep the notification state of a day extension on the single paid update.
+            sub_payload.update(last_notification_sent=None, status_from_panel="ACTIVE_EXTENDED_BY_BOT")
         try:
             new_or_updated_sub = await subscription_dal.upsert_subscription(
                 session, sub_payload
@@ -723,7 +730,7 @@ class SubscriptionService:
         panel_update_payload = self._build_panel_update_payload(
             panel_user_uuid=panel_user_uuid,
             expire_at=final_end_date,
-            status="ACTIVE",
+            status="DISABLED" if referee_days and db_user.is_banned else "ACTIVE",
             traffic_limit_bytes=settings.user_traffic_limit_bytes,
             hwid_device_limit=effective_device_limit,
         )
@@ -744,6 +751,11 @@ class SubscriptionService:
             )
             return None
 
+        if referee_days:
+            logging.info(
+                "Payment %s: panel expiry for user %s set to %s (%s plus %s referral days).",
+                payment_db_id, user_id, final_end_date, base_end_date, referee_days,
+            )
         final_subscription_url = updated_panel_user.get("subscriptionUrl")
         final_panel_short_uuid = updated_panel_user.get("shortUuid", panel_short_uuid)
 
@@ -766,6 +778,8 @@ class SubscriptionService:
         return {
             "subscription_id": new_or_updated_sub.subscription_id,
             "end_date": final_end_date,
+            "base_end_date": base_end_date,
+            "referral": referral,
             "is_active": True,
             "panel_user_uuid": panel_user_uuid,
             "panel_short_uuid": final_panel_short_uuid,

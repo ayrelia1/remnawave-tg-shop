@@ -296,15 +296,9 @@ class CryptoPayService:
                         f"CryptoPay webhook: activation failed for payment {payment_db_id}"
                     )
 
-                referral_bonus = None
-                if sale_mode != "lte_topup":
-                    referral_bonus = await referral_service.apply_referral_bonuses_for_payment(
-                        session,
-                        user_id,
-                        int(months) or 1,
-                        current_payment_db_id=payment_db_id,
-                        skip_if_active_before_payment=False,
-                    )
+                referral = activation.get("referral")
+                if referral:
+                    await referral_service.apply_inviter_bonus(session, referral)
                 await session.commit()
             except Exception as e:
                 await session.rollback()
@@ -320,10 +314,7 @@ class CryptoPayService:
             display_link, button_link = await prepare_config_links(settings, raw_config_link)
             config_link_text = display_link or _("config_link_not_available")
             final_end = activation.get("end_date")
-            applied_days = 0
-            if referral_bonus and referral_bonus.get("referee_new_end_date"):
-                final_end = referral_bonus["referee_new_end_date"]
-                applied_days = referral_bonus.get("referee_bonus_applied_days", 0)
+            applied_days = referral.referee_days if referral else 0
             days_total = max(0, (final_end - datetime.now(timezone.utc)).days) if final_end else 0
 
             if sale_mode == "lte_topup":
@@ -344,7 +335,7 @@ class CryptoPayService:
                 text = _("payment_successful_with_referral_bonus_full",
                          months=int(months),
                          days=days_total,
-                         base_end_date=activation["end_date"].strftime('%d.%m.%Y'),
+                         base_end_date=activation["base_end_date"].strftime("%d.%m.%Y"),
                          bonus_days=applied_days,
                          final_end_date=final_end.strftime('%d.%m.%Y'),
                          inviter_name=inviter_name_display,

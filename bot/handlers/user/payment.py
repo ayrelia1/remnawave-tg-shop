@@ -387,27 +387,14 @@ async def process_successful_payment(session: AsyncSession, bot: Bot,
             )
             return False
 
-        base_subscription_end_date = activation_details['end_date']
-        final_end_date_for_user = base_subscription_end_date
+        final_end_date_for_user = activation_details['end_date']
         applied_promo_bonus_days = activation_details.get(
             "applied_promo_bonus_days", 0)
 
-        referral_bonus_info = None
-        if sale_mode != "lte_topup":
-            referral_bonus_info = await referral_service.apply_referral_bonuses_for_payment(
-                session,
-                user_id,
-                months_for_activation or int(subscription_months) or 1,
-                current_payment_db_id=payment_db_id,
-                skip_if_active_before_payment=False,
-            )
-        applied_referee_bonus_days_from_referral: Optional[int] = None
-        if referral_bonus_info and referral_bonus_info.get(
-                "referee_new_end_date"):
-            final_end_date_for_user = referral_bonus_info[
-                "referee_new_end_date"]
-            applied_referee_bonus_days_from_referral = referral_bonus_info.get(
-                "referee_bonus_applied_days")
+        referral = activation_details.get("referral")
+        if referral:
+            await referral_service.apply_inviter_bonus(session, referral)
+        applied_referee_bonus_days_from_referral = referral.referee_days if referral else 0
 
         # Use user's DB language for all user-facing messages
         user_lang = db_user.language_code if db_user and db_user.language_code else settings.DEFAULT_LANGUAGE
@@ -484,7 +471,7 @@ async def process_successful_payment(session: AsyncSession, bot: Bot,
                     "payment_successful_with_referral_bonus_full",
                     months=int(subscription_months),
                     days=days_total,
-                    base_end_date=base_subscription_end_date.strftime('%d.%m.%Y'),
+                    base_end_date=activation_details["base_end_date"].strftime('%d.%m.%Y'),
                     bonus_days=applied_referee_bonus_days_from_referral,
                     final_end_date=final_end_date_for_user.strftime('%d.%m.%Y'),
                     inviter_name=inviter_name_display,

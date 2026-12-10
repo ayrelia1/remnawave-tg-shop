@@ -115,7 +115,7 @@ def _service(settings=None, subscription_service=None):
             }
 
     class _ReferralService:
-        async def apply_referral_bonuses_for_payment(self, *args, **kwargs):
+        async def apply_inviter_bonus(self, *args, **kwargs):
             return None
 
     return Pay2328Service(
@@ -938,11 +938,11 @@ async def test_lte_topup_uses_frozen_product_and_skips_referral_days(webhook_env
     payment.subscription_duration_months = 0
     service = _service()
     service.subscription_service.activate_subscription = AsyncMock(wraps=service.subscription_service.activate_subscription)
-    service.referral_service.apply_referral_bonuses_for_payment = AsyncMock()
+    service.referral_service.apply_inviter_bonus = AsyncMock()
     response = await service.webhook_route(_FakeRequest(_signed_webhook()))
     assert response.status == 200
     call = service.subscription_service.activate_subscription.await_args
     assert call.args[2] == 0
     assert call.kwargs["sale_mode"] == "lte_topup"
     assert call.kwargs["traffic_gb"] == 25
-    service.referral_service.apply_referral_bonuses_for_payment.assert_not_awaited()
+    service.referral_service.apply_inviter_bonus.assert_not_awaited()

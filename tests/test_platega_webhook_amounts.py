@@ -11,10 +11,15 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import select
 
 from bot.services import platega_service as platega_module
 from bot.services.platega_service import PlategaService
+from bot.services.referral_service import ReferralService
+from bot.utils.date_utils import add_months, as_utc
 from db.dal import payment_dal, user_dal
+from db.models import Payment, Subscription, User
+from test_lte_service import flow as referral_flow, invoice
 
 
 MERCHANT_ID = "merchant-1"
@@ -136,7 +141,7 @@ def service():
             }
 
     class _ReferralService:
-        async def apply_referral_bonuses_for_payment(self, *args, **kwargs):
+        async def apply_inviter_bonus(self, *args, **kwargs):
             return None
 
     return PlategaService(
@@ -152,6 +157,55 @@ def service():
 
 def _confirmed(amount):
     return {"id": "tx-1", "status": "CONFIRMED", "amount": amount, "currency": "RUB"}
+
+
+async def test_referral_payment_retry_grants_one_full_term(service, referral_flow):
+    flow = referral_flow
+    flow.settings.device_subscription_options[5][1] = ORDER_AMOUNT
+    flow.settings.referral_bonus_referee = {1: 1}
+    flow.settings.referral_bonus_inviter = {}
+    flow.settings.LOG_PAYMENTS = False
+    flow.settings.SUBSCRIPTION_MINI_APP_URL = None
+    service.async_session_factory = flow.factory
+    service.settings = flow.settings
+    service.subscription_service = flow.subscription
+    service.bot = flow.bot
+    service.referral_service = ReferralService(flow.settings, flow.subscription, flow.bot, service.i18n)
+
+    async with flow.factory() as session:
+        session.add(User(user_id=2, first_name="Inviter"))
+        (await session.get(User, 1)).referred_by_id = 2
+        session.add(Subscription(user_id=1, panel_user_uuid="42", panel_subscription_uuid="short",
+                                 end_date=datetime.now(timezone.utc) - timedelta(minutes=1),
+                                 is_active=False, status_from_panel="EXPIRED"))
+        payment = await invoice(session, value=1, amount=ORDER_AMOUNT)
+        payment.status = "pending_platega"
+        payment.provider = "platega"
+        payment.provider_payment_id = "tx-1"
+        payment_id = payment.payment_id
+        await session.commit()
+
+    request = _FakeRequest(_confirmed(ORDER_AMOUNT))
+    flow.panel.reject_patch = True
+    assert (await service.webhook_route(request)).status == 500
+    flow.bot.send_message.assert_not_awaited()
+    async with flow.factory() as session:
+        assert (await session.get(Payment, payment_id)).status == "pending_platega"
+        assert (await session.scalars(select(Subscription))).one().is_active is False
+
+    flow.panel.reject_patch = False
+    assert (await service.webhook_route(request)).status == 200
+    assert (await service.webhook_route(request)).status == 200
+    async with flow.factory() as session:
+        sub = (await session.scalars(select(Subscription))).one()
+        expected = add_months(as_utc(sub.start_date), 1) + timedelta(days=1)
+        assert as_utc(sub.end_date) == expected
+        assert sub.is_active and sub.duration_months == 1
+        assert (await session.get(Payment, payment_id)).status == "succeeded"
+    assert len(flow.panel.updates) == 2  # One rejected PATCH, one successful PATCH.
+    assert flow.panel.user["expireAt"] == expected.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    flow.bot.send_message.assert_awaited_once()
+    assert flow.bot.send_message.await_args.args[:2] == (1, "payment_successful_with_referral_bonus_full")
 
 
 @pytest.mark.parametrize(
@@ -258,11 +312,11 @@ async def test_lte_topup_uses_frozen_product_and_skips_referral_days(service, ma
     payment.subscription_duration_months = 0
     monkeypatch.setattr(payment_dal, "get_payment_by_provider_payment_id", AsyncMock(return_value=payment))
     service.subscription_service.activate_subscription = AsyncMock(wraps=service.subscription_service.activate_subscription)
-    service.referral_service.apply_referral_bonuses_for_payment = AsyncMock()
+    service.referral_service.apply_inviter_bonus = AsyncMock()
     response = await service.webhook_route(_FakeRequest(_confirmed(ORDER_AMOUNT)))
     assert response.status == 200
     call = service.subscription_service.activate_subscription.await_args
     assert call.args[2] == 0
     assert call.kwargs["sale_mode"] == "lte_topup"
     assert call.kwargs["traffic_gb"] == 25
-    service.referral_service.apply_referral_bonuses_for_payment.assert_not_awaited()
+    service.referral_service.apply_inviter_bonus.assert_not_awaited()

@@ -344,7 +344,6 @@ class FreeKassaService:
                 return web.Response(status=400, text="amount_validation_error")
 
             activation = None
-            referral_bonus = None
             try:
                 provider_id = str(provider_payment_id or f"freekassa:{order_id_str}")
                 marked = await payment_dal.mark_provider_payment_succeeded_once(
@@ -381,15 +380,9 @@ class FreeKassaService:
                         f"FreeKassa webhook: activation failed for payment {payment.payment_id}"
                     )
 
-                referral_bonus = None
-                if sale_mode != "lte_topup":
-                    referral_bonus = await self.referral_service.apply_referral_bonuses_for_payment(
-                        session,
-                        payment.user_id,
-                        int(months),
-                        current_payment_db_id=payment.payment_id,
-                        skip_if_active_before_payment=False,
-                    )
+                referral = activation.get("referral")
+                if referral:
+                    await self.referral_service.apply_inviter_bonus(session, referral)
 
                 await session.commit()
             except Exception as e:
@@ -410,13 +403,7 @@ class FreeKassaService:
             months = (payment.lte_traffic_bytes / 2**30 if sale_mode == "lte_topup"
                       else (payment.subscription_duration_months or 1))
 
-            applied_days = 0
-            if referral_bonus and referral_bonus.get("referee_new_end_date"):
-                final_end = referral_bonus["referee_new_end_date"]
-                applied_days = referral_bonus.get("referee_bonus_applied_days", 0)
-
-            if not final_end and activation and activation.get("end_date"):
-                final_end = activation["end_date"]
+            applied_days = referral.referee_days if referral else 0
 
             if final_end:
                 end_date_str = final_end.strftime("%d.%m.%Y")
@@ -445,7 +432,7 @@ class FreeKassaService:
                     "payment_successful_with_referral_bonus_full",
                     months=months,
                     days=days_total,
-                    base_end_date=activation["end_date"].strftime("%d.%m.%Y") if activation and activation.get("end_date") else end_date_str,
+                    base_end_date=activation["base_end_date"].strftime("%d.%m.%Y"),
                     bonus_days=applied_days,
                     final_end_date=end_date_str,
                     inviter_name=inviter_name_display,

@@ -165,7 +165,6 @@ class StarsService:
         device_limit_from_payment = payment_record.hwid_device_limit if payment_record else None
 
         activation_details = None
-        referral_bonus = None
         try:
             provider_payment_id = str(
                 message.successful_payment.provider_payment_charge_id
@@ -200,14 +199,9 @@ class StarsService:
                     f"Failed to activate subscription after stars payment {payment_db_id}"
                 )
 
-            if sale_mode != "lte_topup":
-                referral_bonus = await self.referral_service.apply_referral_bonuses_for_payment(
-                    session,
-                    message.from_user.id,
-                    int(months) or 1,
-                    current_payment_db_id=payment_db_id,
-                    skip_if_active_before_payment=False,
-                )
+            referral = activation_details.get("referral")
+            if referral:
+                await self.referral_service.apply_inviter_bonus(session, referral)
             await session.commit()
         except Exception as e_upd:
             await session.rollback()
@@ -216,10 +210,8 @@ class StarsService:
                 exc_info=True)
             return
 
-        applied_days = referral_bonus.get("referee_bonus_applied_days") if referral_bonus else None
-        final_end = referral_bonus.get("referee_new_end_date") if referral_bonus else None
-        if not final_end:
-            final_end = activation_details["end_date"]
+        applied_days = referral.referee_days if referral else 0
+        final_end = activation_details["end_date"]
         days_total = max(0, (final_end - datetime.now(timezone.utc)).days) if final_end else 0
 
         # Always use user's language from DB for user-facing messages
@@ -254,7 +246,7 @@ class StarsService:
                 "payment_successful_with_referral_bonus_full",
                 months=months,
                 days=days_total,
-                base_end_date=activation_details["end_date"].strftime('%Y-%m-%d'),
+                base_end_date=activation_details["base_end_date"].strftime("%Y-%m-%d"),
                 bonus_days=applied_days,
                 final_end_date=final_end.strftime('%Y-%m-%d'),
                 inviter_name=inviter_name_display,

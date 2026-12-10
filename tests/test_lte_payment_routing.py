@@ -92,7 +92,7 @@ async def test_fiat_provider_routes_topup_without_referral_days(provider, monkey
         "end_date": datetime.now(timezone.utc) + timedelta(days=30),
         "subscription_url": "https://example.test/sub/key", "applied_promo_bonus_days": 0,
     }))
-    referral = SimpleNamespace(apply_referral_bonuses_for_payment=AsyncMock())
+    referral = SimpleNamespace(apply_inviter_bonus=AsyncMock())
     settings = Settings(_env_file=None, BOT_TOKEN="test", LOG_PAYMENTS=False,
                         FREEKASSA_ENABLED=True, FREEKASSA_MERCHANT_ID="1", FREEKASSA_API_KEY="test-key",
                         FREEKASSA_SECOND_SECRET="test-secret", FREEKASSA_PAYMENT_IP="127.0.0.1",
@@ -121,7 +121,7 @@ async def test_fiat_provider_routes_topup_without_referral_days(provider, monkey
     assert call.args[2] == 0
     assert call.kwargs["sale_mode"] == "lte_topup"
     assert call.kwargs["traffic_gb"] == 25
-    referral.apply_referral_bonuses_for_payment.assert_not_awaited()
+    referral.apply_inviter_bonus.assert_not_awaited()
 
 
 async def test_stars_invoice_freezes_topup_and_duplicate_payment_is_idempotent(flow):
@@ -129,7 +129,7 @@ async def test_stars_invoice_freezes_topup_and_duplicate_payment_is_idempotent(f
     flow.settings.SUBSCRIPTION_MINI_APP_URL = None
     flow.settings.LOG_PAYMENTS = False
     flow.bot.send_invoice = AsyncMock()
-    referral = SimpleNamespace(apply_referral_bonuses_for_payment=AsyncMock())
+    referral = SimpleNamespace(apply_inviter_bonus=AsyncMock())
     stars = StarsService(flow.bot, flow.settings, flow.lte.i18n, flow.subscription, referral)
     async with flow.factory() as session:
         payment_id = await stars.create_invoice(session, 1, 25, 100, "Traffic top-up", sale_mode="lte_topup")
@@ -145,7 +145,7 @@ async def test_stars_invoice_freezes_topup_and_duplicate_payment_is_idempotent(f
         await stars.process_successful_payment(session, message, payment_id, 999, 100,
                                                 {"i18n_instance": flow.lte.i18n}, sale_mode="subscription")
         assert (await session.get(LteAccount, 1)).credited_bytes == 25 * 2**30
-        referral.apply_referral_bonuses_for_payment.assert_not_awaited()
+        referral.apply_inviter_bonus.assert_not_awaited()
 
 
 async def test_cryptopay_uses_database_product_even_with_stale_metadata(flow):
@@ -162,7 +162,7 @@ async def test_cryptopay_uses_database_product_even_with_stale_metadata(flow):
                           "subscription_months": "999", "sale_mode": "subscription"})
     update = SimpleNamespace(payload=SimpleNamespace(payload=payload, fiat="RUB", asset=None,
                                                      paid_asset=None, amount="100", invoice_id=55))
-    referral = SimpleNamespace(apply_referral_bonuses_for_payment=AsyncMock())
+    referral = SimpleNamespace(apply_inviter_bonus=AsyncMock())
     app = dict(async_session_factory=flow.factory, bot=flow.bot, settings=flow.settings,
                i18n=flow.lte.i18n, subscription_service=flow.subscription, referral_service=referral)
     service = CryptoPayService.__new__(CryptoPayService)
@@ -170,13 +170,13 @@ async def test_cryptopay_uses_database_product_even_with_stale_metadata(flow):
     await service._invoice_paid_handler(update, app)
     async with flow.factory() as session:
         assert (await session.get(LteAccount, 1)).credited_bytes == 25 * 2**30
-    referral.apply_referral_bonuses_for_payment.assert_not_awaited()
+    referral.apply_inviter_bonus.assert_not_awaited()
 
 
 async def test_yookassa_uses_database_product_even_with_stale_metadata(flow):
     settings = Settings(_env_file=None, BOT_TOKEN="test", LOG_PAYMENTS=False,
                         YOOKASSA_AUTOPAYMENTS_ENABLED=False)
-    referral = SimpleNamespace(apply_referral_bonuses_for_payment=AsyncMock())
+    referral = SimpleNamespace(apply_inviter_bonus=AsyncMock())
     async with flow.factory() as session:
         payment = await invoice(session, "lte_topup", 25, None)
         payment.provider = "yookassa"
@@ -193,4 +193,4 @@ async def test_yookassa_uses_database_product_even_with_stale_metadata(flow):
         assert await process_successful_payment(session, flow.bot, payload, flow.lte.i18n, settings,
                                                 flow.panel, flow.subscription, referral)
         assert (await session.get(LteAccount, 1)).credited_bytes == 25 * 2**30
-    referral.apply_referral_bonuses_for_payment.assert_not_awaited()
+    referral.apply_inviter_bonus.assert_not_awaited()

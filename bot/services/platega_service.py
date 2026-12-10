@@ -290,15 +290,9 @@ class PlategaService:
                             f"Platega webhook: activation failed for payment {payment.payment_id}"
                         )
 
-                    referral_bonus = None
-                    if sale_mode != "lte_topup":
-                        referral_bonus = await self.referral_service.apply_referral_bonuses_for_payment(
-                            session,
-                            payment.user_id,
-                            int(payment_months),
-                            current_payment_db_id=payment.payment_id,
-                            skip_if_active_before_payment=False,
-                        )
+                    referral = activation.get("referral")
+                    if referral:
+                        await self.referral_service.apply_inviter_bonus(session, referral)
 
                     await session.commit()
                 except Exception as exc:
@@ -314,12 +308,8 @@ class PlategaService:
                 config_link_display, connect_button_url = await prepare_config_links(self.settings, raw_config_link)
                 config_link_text = config_link_display or _("config_link_not_available")
                 final_end = activation.get("end_date") if activation else None
-                applied_days = 0
+                applied_days = referral.referee_days if referral else 0
                 applied_promo_days = activation.get("applied_promo_bonus_days", 0) if activation else 0
-
-                if referral_bonus and referral_bonus.get("referee_new_end_date"):
-                    final_end = referral_bonus["referee_new_end_date"]
-                    applied_days = referral_bonus.get("referee_bonus_applied_days", 0)
 
                 days_total = max(0, (final_end - datetime.now(timezone.utc)).days) if final_end else 0
                 traffic_label = str(int(payment_months)) if float(payment_months).is_integer() else f"{payment_months:g}"
@@ -346,7 +336,7 @@ class PlategaService:
                         "payment_successful_with_referral_bonus_full",
                         months=payment_months,
                         days=days_total,
-                        base_end_date=activation["end_date"].strftime("%d.%m.%Y") if activation and activation.get("end_date") else final_end.strftime("%d.%m.%Y") if final_end else "",
+                        base_end_date=activation["base_end_date"].strftime("%d.%m.%Y"),
                         bonus_days=applied_days,
                         final_end_date=final_end.strftime("%d.%m.%Y") if final_end else "",
                         inviter_name=inviter_name_display,
