@@ -14,6 +14,11 @@ services:
     volumes:
       - ./locales:/app/locales
     restart: unless-stopped
+    logging: &app-logging
+      driver: json-file
+      options:
+        max-size: "300m"
+        max-file: "3"
     depends_on:
       remnawave-tg-shop-db:
         condition: service_healthy
@@ -36,11 +41,7 @@ services:
       remnawave-tg-shop-db:
         condition: service_healthy
     command: ["python", "scheduler.py"]
-    logging:
-      driver: json-file
-      options:
-        max-size: "100m"
-        max-file: "3"
+    logging: *app-logging
 
   remnawave-tg-shop-db:
     image: postgres:17
