@@ -36,6 +36,11 @@ services:
       remnawave-tg-shop-db:
         condition: service_healthy
     command: ["python", "scheduler.py"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "3"
 
   remnawave-tg-shop-db:
     image: postgres:17
