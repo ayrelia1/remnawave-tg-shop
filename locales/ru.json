@@ -1,5 +1,6 @@
 {
   "welcome": "::bolt:: Добро пожаловать, <b>{user_name}</b>",
+  "channel_subscription_required_alert": "📢 Ещё один шаг\n\nПодпишитесь на канал и нажмите «Проверить подписку».",
   "channel_subscription_required": "::megaphone:: <b>Ещё один шаг</b>\n\nПодпишитесь на канал и нажмите «Проверить подписку».",
   "channel_subscription_join_button": "Перейти в канал",
   "channel_subscription_verify_button": "Проверить подписку",

@@ -356,3 +356,32 @@ async def test_channel_gate_allows_welcome_verification_and_still_blocks_other_a
     })
 
     assert handler.await_count == int(allowed)
+
+
+@pytest.mark.parametrize("lang", ["ru", "en"])
+@pytest.mark.parametrize("action", ["channel_subscription:verify", "main_action:subscribe"])
+async def test_channel_alert_is_plain_and_message_keeps_html(welcome_env, lang, action):
+    env = welcome_env
+    env["user"] = _db_user()
+    deps = env["dependencies"]
+    deps["i18n_data"]["current_language"] = lang
+    callback = _callback(env, action)
+    if action == "channel_subscription:verify":
+        env["bot"].get_chat_member.return_value = SimpleNamespace(status="left")
+        await start_handlers.verify_channel_subscription_callback(callback, **deps)
+        prompt = env["edit_prompt"].await_args.args[1]
+    else:
+        middleware = ChannelSubscriptionMiddleware(
+            deps["settings"], deps["i18n_data"]["i18n_instance"]
+        )
+        await middleware(AsyncMock(), Update(update_id=1, callback_query=callback), {
+            **deps, "event_from_user": env["sender"], "bot": env["bot"],
+        })
+        prompt = env["bot"].await_args.args[0].text
+
+    alerts = [call.args[0].text for call in env["bot"].await_args_list
+              if getattr(call.args[0], "show_alert", False)]
+    assert "<tg-emoji" in prompt and "<b>" in prompt
+    title = "Ещё один шаг" if lang == "ru" else "One more step"
+    body = prompt.split("\n\n", 1)[1]
+    assert alerts == [f"📢 {title}\n\n{body}"]

@@ -372,7 +372,7 @@ async def ensure_required_channel_subscription(
             except Exception as exc:
                 logging.debug("Suppressed exception in bot/handlers/user/start.py: %s", exc)
         try:
-            await event.answer(prompt_text, show_alert=True)
+            await event.answer(translate("channel_subscription_required_alert"), show_alert=True)
         except Exception as exc:
             logging.debug("Suppressed exception in bot/handlers/user/start.py: %s", exc)
     else:

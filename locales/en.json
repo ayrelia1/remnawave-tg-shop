@@ -1,5 +1,6 @@
 {
   "welcome": "::bolt:: Welcome, <b>{user_name}</b>",
+  "channel_subscription_required_alert": "📢 One more step\n\nJoin the channel, then tap \"Check subscription\".",
   "channel_subscription_required": "::megaphone:: <b>One more step</b>\n\nJoin the channel, then tap \"Check subscription\".",
   "channel_subscription_join_button": "Open channel",
   "channel_subscription_verify_button": "Check subscription",

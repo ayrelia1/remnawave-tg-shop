@@ -111,7 +111,8 @@ class ChannelSubscriptionMiddleware(BaseMiddleware):
         prompt_text = translate("channel_subscription_required")
 
         if event.callback_query:
-            await self._handle_callback(event.callback_query, prompt_text, keyboard, data)
+            alert_text = translate("channel_subscription_required_alert")
+            await self._handle_callback(event.callback_query, prompt_text, alert_text, keyboard, data)
             return
 
         if message_object:
@@ -129,11 +130,12 @@ class ChannelSubscriptionMiddleware(BaseMiddleware):
         self,
         callback: CallbackQuery,
         prompt_text: str,
+        alert_text: str,
         keyboard,
         data: Dict[str, Any],
     ) -> None:
         try:
-            await callback.answer(prompt_text, show_alert=True)
+            await callback.answer(alert_text, show_alert=True)
         except Exception as exc:
             logging.debug("Failed to answer callback for channel gate prompt: %s", exc)
 
