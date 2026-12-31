@@ -13,6 +13,7 @@
   "main_menu_trial_available": "::moon:: Подписка не активна\n::star:: Выберите тариф — доступ включится сразу после оплаты\n::sparkle:: Или попробуйте бесплатно — <b>{days} дн.</b> пробного периода",
   "menu_activate_trial_button": "Пробный период",
   "menu_subscribe_inline": "Купить",
+  "promo_plans_button": "Тарифы",
   "menu_my_subscription_inline": "Моя подписка",
   "tasks_button": "Задания",
   "tasks_intro": "::star:: <b>Задания</b>\n\nЗдесь можно получать дополнительные дни доступа. Пока доступно одно задание:",

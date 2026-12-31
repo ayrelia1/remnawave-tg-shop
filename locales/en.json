@@ -13,6 +13,7 @@
   "main_menu_trial_available": "::moon:: No active subscription\n::star:: Pick a plan — access turns on right after payment\n::sparkle:: Or try it free — <b>{days} days</b> of trial",
   "menu_activate_trial_button": "Free Trial",
   "menu_subscribe_inline": "Purchase",
+  "promo_plans_button": "Plans",
   "menu_my_subscription_inline": "My Subscription",
   "tasks_button": "Tasks",
   "tasks_intro": "::star:: <b>Tasks</b>\n\nEarn extra days of access here. One task is available now:",

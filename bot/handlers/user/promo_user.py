@@ -14,6 +14,7 @@ from bot.services.subscription_service import SubscriptionService
 from bot.keyboards.inline.user_keyboards import (
     get_back_to_main_menu_markup,
     get_connect_and_main_keyboard,
+    get_discount_promo_keyboard,
 )
 from datetime import datetime
 from bot.middlewares.i18n import JsonI18n
@@ -203,7 +204,7 @@ async def process_promo_code_input(message: types.Message, state: FSMContext,
                     discount=discount_pct,
                     minutes=promo_code_service.discount_payment_timeout_minutes,
                 )
-                reply_markup = get_back_to_main_menu_markup(current_lang, i18n)
+                reply_markup = get_discount_promo_keyboard(current_lang, i18n)
             else:
                 # Both failed
                 await session.rollback()

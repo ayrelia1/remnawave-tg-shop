@@ -17,6 +17,7 @@ from bot.keyboards.inline.user_keyboards import (
     CHANNEL_SUBSCRIPTION_VERIFY_CALLBACK,
     CHANNEL_SUBSCRIPTION_WELCOME_VERIFY_PREFIX,
     get_back_to_main_menu_markup,
+    get_discount_promo_keyboard,
     get_main_menu_inline_keyboard,
     get_language_selection_keyboard,
     get_channel_subscription_keyboard,
@@ -709,7 +710,6 @@ async def start_command_handler(message: types.Message,
                     except Exception as notify_error:
                         logging.error(f"Failed to send discount promo activation notification: {notify_error}")
 
-                from bot.keyboards.inline.user_keyboards import get_back_to_main_menu_markup
                 await message.answer(
                     _(
                         "discount_promo_code_applied_success",
@@ -717,7 +717,7 @@ async def start_command_handler(message: types.Message,
                         discount=discount_pct,
                         minutes=promo_code_service.discount_payment_timeout_minutes,
                     ),
-                    reply_markup=get_back_to_main_menu_markup(current_lang, i18n),
+                    reply_markup=get_discount_promo_keyboard(current_lang, i18n),
                     parse_mode="HTML",
                 )
                 return

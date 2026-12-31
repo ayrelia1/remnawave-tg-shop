@@ -651,6 +651,17 @@ def get_back_to_main_menu_markup(lang: str,
     return builder.as_markup()
 
 
+def get_discount_promo_keyboard(lang: str, i18n_instance) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text=i18n_instance.gettext(lang, "promo_plans_button"),
+        callback_data="main_action:subscribe",
+        icon_custom_emoji_id=PREMIUM_EMOJI_SUBSCRIBE,
+    )
+    builder.attach(InlineKeyboardBuilder.from_markup(get_back_to_main_menu_markup(lang, i18n_instance)))
+    return builder.as_markup()
+
+
 def get_subscribe_only_markup(lang: str, i18n_instance) -> InlineKeyboardMarkup:
     _ = lambda key, **kwargs: i18n_instance.gettext(lang, key, **kwargs)
     builder = InlineKeyboardBuilder()

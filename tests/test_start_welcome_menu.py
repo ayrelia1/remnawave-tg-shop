@@ -1,5 +1,6 @@
 """Only a new user's first trial-eligible welcome has a shortened menu."""
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,7 +9,7 @@ import pytest
 from aiogram import Bot
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
-from bot.handlers.user import start as start_handlers
+from bot.handlers.user import promo_user, start as start_handlers
 from bot.keyboards.inline.user_keyboards import (
     get_channel_subscription_keyboard,
     get_main_menu_inline_keyboard,
@@ -101,6 +102,35 @@ def welcome_env(monkeypatch):
     monkeypatch.setattr(start_handlers, "edit_or_send_with_photo", env["menu"])
     monkeypatch.setattr(start_handlers, "safe_edit_text", env["edit_prompt"])
     return env
+
+
+@pytest.mark.parametrize("lang,labels", [("ru", ["Тарифы", "Назад"]), ("en", ["Plans", "Back"])])
+@pytest.mark.parametrize("entry", ["start", "promo"])
+async def test_discount_success_opens_plans_before_back(welcome_env, monkeypatch, lang, labels, entry):
+    env = welcome_env
+    deps = env["dependencies"]
+    deps["settings"].LOG_PROMO_ACTIVATIONS = False
+    deps["settings"].REQUIRED_CHANNEL_SUBSCRIBE_TO_USE = False
+    deps["i18n_data"]["current_language"] = lang
+    service = SimpleNamespace(
+        apply_promo_code=AsyncMock(return_value=(False, "not a bonus")),
+        apply_discount_promo_code=AsyncMock(return_value=(True, 20)),
+        discount_payment_timeout_minutes=30,
+    )
+    message = SimpleNamespace(from_user=env["sender"], bot=env["bot"], text="2027", answer=AsyncMock())
+    if entry == "start":
+        monkeypatch.setattr(start_handlers, "PromoCodeService", lambda *args: service)
+        await start_handlers.start_command_handler(
+            message, env["state"], promo_match=re.fullmatch(r"promo_(\w+)", "promo_2027"), **deps
+        )
+    else:
+        env["state"].get_state = AsyncMock()
+        await promo_user.process_promo_code_input(
+            message, env["state"], promo_code_service=service, bot=env["bot"], **deps
+        )
+    markup = message.answer.await_args.kwargs["reply_markup"]
+    assert [[button.text for button in row] for row in markup.inline_keyboard] == [[label] for label in labels]
+    assert _actions(markup) == ["main_action:subscribe", "main_action:back_to_main"]
 
 
 def _callback(env, data):
