@@ -200,7 +200,8 @@ async def process_promo_code_input(message: types.Message, state: FSMContext,
                 response_to_user_text = _(
                     "discount_promo_code_applied_success",
                     code=hcode(code_input.upper()),
-                    discount=discount_pct
+                    discount=discount_pct,
+                    minutes=promo_code_service.discount_payment_timeout_minutes,
                 )
                 reply_markup = get_back_to_main_menu_markup(current_lang, i18n)
             else:

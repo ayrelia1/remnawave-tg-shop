@@ -52,7 +52,8 @@ class StarsService:
 
     async def create_invoice(self, session: AsyncSession, user_id: int, months: float,
                              stars_price: int, description: str, sale_mode: str = "subscription",
-                             promo_code_service=None, device_limit: Optional[int] = None) -> Optional[int]:
+                             promo_code_service=None, device_limit: Optional[int] = None,
+                             discount_note: str = "") -> Optional[int]:
         # Always resolve base price server-side and reject unknown packages.
         settings = self.settings
         if sale_mode == "subscription" and device_limit is None:
@@ -68,17 +69,7 @@ class StarsService:
 
         original_stars_price = int(resolved_base_price)
 
-        # Detect callback tampering (or stale callback payload) and prefer server-side price.
-        if int(stars_price) != original_stars_price:
-            logging.warning(
-                "Stars callback price mismatch for user %s: callback=%s, resolved=%s, sale_mode=%s, months=%s",
-                user_id,
-                stars_price,
-                original_stars_price,
-                sale_mode,
-                months,
-            )
-
+        offered_price = stars_price
         # Invoice amount starts from the base price and discount is applied once.
         stars_price = original_stars_price
         discount_amount_stars = None
@@ -102,6 +93,10 @@ class StarsService:
                     stars_price,
                 )
 
+        # A stale discounted button must never issue a full-price invoice.
+        if offered_price != stars_price:
+            raise payment_dal.CheckoutOfferChanged("Stars price changed")
+
         payment_record_data = {
             "user_id": user_id,
             "amount": float(stars_price),
@@ -114,13 +109,17 @@ class StarsService:
             "product_type": sale_mode,
             "purchase_value": months,
             "provider": "telegram_stars",
-            "promo_code_id": promo_code_id,
+            "promo_code_id": promo_code_id if discount_amount_stars else None,
             "hwid_device_limit": device_limit if sale_mode != "lte_topup" else None,
         }
         try:
             db_payment_record = await payment_dal.create_payment_record(
                 session, payment_record_data, settings=self.settings)
+            claim = await payment_dal.claim_invoice_discount(session, db_payment_record)
             await session.commit()
+        except payment_dal.CheckoutOfferChanged:
+            await session.rollback()
+            raise
         except Exception as e_db:
             await session.rollback()
             logging.error(f"Failed to create stars payment record: {e_db}",
@@ -128,12 +127,12 @@ class StarsService:
             return None
 
         payload = f"{db_payment_record.payment_id}:{months}:{sale_mode}"
-        prices = [LabeledPrice(label=description, amount=stars_price)]
         try:
+            prices = [LabeledPrice(label=description, amount=stars_price)]
             await self.bot.send_invoice(
                 chat_id=user_id,
                 title=description,
-                description=description,
+                description=f"{description}\n\n{discount_note}" if claim and discount_note else description,
                 payload=payload,
                 provider_token=self.settings.STARS_PROVIDER_TOKEN or "",
                 currency="XTR",
@@ -141,6 +140,7 @@ class StarsService:
             )
             return db_payment_record.payment_id
         except Exception as e_inv:
+            await payment_dal.fail_invoice_creation(session, db_payment_record.payment_id, claim)
             logging.error(f"Failed to send Telegram Stars invoice: {e_inv}",
                           exc_info=True)
             return None

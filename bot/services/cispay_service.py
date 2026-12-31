@@ -97,69 +97,6 @@ class CisPayService:
         ).hexdigest()
         return hmac.compare_digest(expected, received_signature)
 
-    async def _record_discount_metadata(
-        self,
-        *,
-        payment_db_id: int,
-        user_id: int,
-        months: float,
-        amount: float,
-        promo_code_service,
-        session,
-    ) -> None:
-        if not promo_code_service or not session:
-            return
-
-        from db.dal import active_discount_dal
-
-        active_discount = await active_discount_dal.get_active_discount(session, user_id)
-        if not active_discount:
-            return
-
-        discount_pct = active_discount.discount_percentage
-        promo_code_id = active_discount.promo_code_id
-        denominator = 1 - discount_pct / 100
-        original_amount = None
-        discount_amount = None
-
-        if denominator <= 0:
-            issued = await payment_dal.get_payment_by_db_id(session, payment_db_id)
-            original_amount = getattr(issued, "original_amount", None)
-            if original_amount is not None:
-                discount_amount = original_amount - amount
-            else:
-                logging.warning(
-                    "cisPay discount %s%% has invalid denominator and no fallback price for months=%s.",
-                    discount_pct,
-                    months,
-                )
-                return
-        else:
-            original_amount = amount / denominator
-            discount_amount = original_amount - amount
-
-        logging.info(
-            "Recording %s%% discount for cisPay payment: original %.2f -> final %s",
-            discount_pct,
-            original_amount,
-            amount,
-        )
-        try:
-            await payment_dal.update_payment_discount_info(
-                session,
-                payment_db_id,
-                original_amount,
-                discount_amount,
-                promo_code_id,
-            )
-            await session.commit()
-        except Exception as exc:
-            logging.warning(
-                "cisPay: failed to update discount metadata for payment %s: %s",
-                payment_db_id,
-                exc,
-            )
-
     async def create_payment(
         self,
         *,
@@ -175,15 +112,6 @@ class CisPayService:
         if not self.configured:
             logging.error("CisPayService is not configured. Cannot create payment.")
             return False, {"message": "service_not_configured"}
-
-        await self._record_discount_metadata(
-            payment_db_id=payment_db_id,
-            user_id=user_id,
-            months=months,
-            amount=amount,
-            promo_code_service=promo_code_service,
-            session=session,
-        )
 
         order_id = self._order_id(payment_db_id)
         body: Dict[str, Any] = {

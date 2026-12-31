@@ -15,9 +15,15 @@ from bot.services.severpay_service import SeverPayService
 from bot.services.stars_service import StarsService
 from config.settings import Settings
 from db.dal import payment_dal, user_dal
-from db.models import LteAccount
+from sqlalchemy import select
+from db.models import ActiveDiscount, LteAccount, Payment, PromoCode, PromoCodeActivation
 from test_lte_service import flow as lte_flow_fixture
-from test_lte_service import invoice
+from test_lte_service import invoice, reserve_discount
+from bot.handlers.user.subscription import (
+    payments_2328, payments_cispay, payments_crypto, payments_freekassa,
+    payments_platega, payments_severpay, payments_yookassa,
+)
+from bot.services.promo_code_service import PromoCodeService
 
 # Re-export the isolated database/panel fixture for pytest's module discovery.
 flow = lte_flow_fixture
@@ -194,3 +200,109 @@ async def test_yookassa_uses_database_product_even_with_stale_metadata(flow):
                                                 flow.panel, flow.subscription, referral)
         assert (await session.get(LteAccount, 1)).credited_bytes == 25 * 2**30
     referral.apply_inviter_bonus.assert_not_awaited()
+
+
+@pytest.mark.parametrize("module,handler,provider,method", [
+    (payments_2328, "pay_2328_callback_handler", "pay2328", "create_invoice"),
+    (payments_platega, "pay_platega_callback_handler", "platega", "create_transaction"),
+    (payments_cispay, "pay_cispay_callback_handler", "cispay", "create_payment"),
+    (payments_severpay, "pay_severpay_callback_handler", "severpay", "create_payment"),
+    (payments_freekassa, "pay_fk_callback_handler", "freekassa", "create_order"),
+    (payments_yookassa, "pay_yk_callback_handler", "yookassa", "create_payment"),
+    (payments_crypto, "pay_crypto_callback_handler", "cryptopay", "create_invoice"),
+])
+@pytest.mark.parametrize("outcome", ["timeout", "undelivered", "delivered", "ordinary"])
+async def test_invoice_discount_delivery(flow, monkeypatch, module, handler, provider, method, outcome):
+    settings = flow.settings
+    settings.YOOKASSA_DEFAULT_RECEIPT_EMAIL = None
+    settings.CRYPTOPAY_ASSET = "RUB"
+    settings.CRYPTOPAY_CURRENCY_TYPE = "fiat"
+    service = SimpleNamespace(configured=True, default_currency="RUB", payment_method_id=1, server_ip=None)
+    url = "https://example.test/checkout"
+    response = dict(id="ref", url=url, uuid="ref", location=url, orderId="ref", payment_url=url)
+    request = AsyncMock(return_value=(True, response))
+    if provider == "cryptopay":
+        service = CryptoPayService(None, "testnet", flow.bot, settings, flow.subscription.i18n,
+                                   flow.factory, flow.subscription, None)
+        service.configured = True
+        service.client = SimpleNamespace(create_invoice=request)
+        request.return_value = SimpleNamespace(invoice_id=1, status="active", bot_invoice_url=url)
+    else:
+        setattr(service, method, request)
+    if provider == "yookassa":
+        request.return_value = dict(id="ref", status="pending", confirmation_url=url)
+    if outcome == "timeout":
+        request.side_effect = TimeoutError()
+    message = SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock())
+    if outcome == "undelivered":
+        message.edit_text.side_effect = TimeoutError()
+        message.answer.side_effect = TimeoutError()
+    price = 100 if outcome == "ordinary" else 50
+    callback = SimpleNamespace(data=f"pay:25:{price}:lte_topup", from_user=SimpleNamespace(id=1),
+                               message=message, answer=AsyncMock())
+    monkeypatch.setattr(module, "resolve_fiat_offer_price_for_user", AsyncMock(return_value=price))
+    async with flow.factory() as session:
+        if outcome != "ordinary":
+            await reserve_discount(session)
+        await getattr(module, handler)(
+            callback=callback, settings=settings, i18n_data={"i18n_instance": flow.subscription.i18n},
+            panel_service=None, session=session, **{provider + "_service": service},
+        )
+        request.assert_awaited_once()
+        active = await session.get(ActiveDiscount, 1)
+        activation = await session.scalar(select(PromoCodeActivation))
+        assert bool(active) == (outcome in {"timeout", "undelivered"})
+        assert bool(activation) == (outcome == "delivered")
+        if outcome in {"ordinary", "delivered"}:
+            buttons = message.edit_text.await_args.kwargs["reply_markup"].inline_keyboard
+            assert buttons[0][0].url == url
+            assert len(buttons) == (2 if outcome == "ordinary" else 1)
+        if provider == "pay2328" and outcome == "timeout":
+            request.side_effect = None
+            await getattr(module, handler)(
+                callback=callback, settings=settings, i18n_data={"i18n_instance": flow.subscription.i18n},
+                panel_service=None, session=session, pay2328_service=service,
+            )
+            assert request.await_count == 2
+            assert (await session.scalars(select(Payment.payment_id))).one() == request.await_args.kwargs["payment_db_id"]
+            assert await session.get(ActiveDiscount, 1) is None
+            assert await session.scalar(select(PromoCodeActivation))
+
+
+async def test_late_payment_consumes_restored_discount_only_once(flow):
+    async with flow.factory() as session:
+        await reserve_discount(session)
+        payment = await invoice(session, amount=250)
+        payment.status = "pending_yookassa"
+        claim = await payment_dal.claim_invoice_discount(session, payment)
+        await session.commit()
+        await payment_dal.fail_invoice_creation(session, payment.payment_id, claim, status=None)
+        assert await session.get(ActiveDiscount, 1)
+        payment.status = "succeeded"
+        promos = PromoCodeService(flow.settings, flow.subscription, flow.bot, flow.subscription.i18n)
+        assert await promos.consume_discount(session, 1, payment.payment_id)
+        await session.commit()
+        assert await session.get(ActiveDiscount, 1) is None
+        assert await session.scalar(select(PromoCode.current_activations)) == 1
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "accepted"])
+async def test_saved_card_discount_depends_on_charge_not_notification(flow, outcome):
+    flow.settings.YOOKASSA_DEFAULT_RECEIPT_EMAIL = None
+    response = {"id": "test-payment", "status": "pending"}
+    create = AsyncMock(return_value=response)
+    if outcome == "timeout":
+        create.side_effect = TimeoutError()
+    message = SimpleNamespace(edit_text=AsyncMock(side_effect=TimeoutError()))
+    async with flow.factory() as session:
+        await reserve_discount(session)
+        accepted = await payments_yookassa._initiate_yk_payment(
+            SimpleNamespace(message=message), settings=flow.settings, session=session,
+            yookassa_service=SimpleNamespace(create_payment=create), promo_code_service=None,
+            i18n=flow.subscription.i18n, current_lang="ru", get_text=lambda key, **kw: key,
+            user_id=1, months=3, price_rub=250, currency_code_for_yk="RUB", save_payment_method=False,
+            back_callback="back", payment_method_id="saved", device_limit=5,
+        )
+        assert accepted == (outcome == "accepted")
+        assert bool(await session.get(ActiveDiscount, 1)) == (outcome == "timeout")
+        assert bool(await session.scalar(select(PromoCodeActivation))) == accepted

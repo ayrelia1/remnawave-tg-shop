@@ -652,7 +652,7 @@ class SubscriptionService:
             duration_days_total = purchased_days
         applied_promo_bonus_days = 0
 
-        if promo_code_id_from_payment:
+        if promo_code_id_from_payment and not payment.discount_applied:
             promo_model = await promo_code_dal.get_promo_code_by_id(
                 session, promo_code_id_from_payment
             )
@@ -822,6 +822,7 @@ class SubscriptionService:
         active_sub = await subscription_dal.get_active_subscription_by_user_id(
             session, user_id, panel_uuid
         )
+        bonus_device_limit = None
         if not active_sub or not active_sub.end_date:
             logging.info(
                 f"No active subscription found for user {user_id}. Creating new one for {bonus_days} days."
@@ -836,6 +837,7 @@ class SubscriptionService:
                 else 0
             )
 
+            bonus_device_limit = settings.base_device_limit
             bonus_sub_payload = {
                 "user_id": user_id,
                 "panel_user_uuid": panel_uuid,
@@ -847,7 +849,7 @@ class SubscriptionService:
                 "status_from_panel": "ACTIVE_BONUS",
                 "traffic_limit_bytes": traffic_limit,
                 "auto_renew_enabled": False,
-                "hwid_device_limit": settings.base_device_limit,
+                "hwid_device_limit": bonus_device_limit,
             }
             await subscription_dal.deactivate_other_active_subscriptions(
                 session, panel_uuid, panel_sub_uuid
@@ -886,6 +888,7 @@ class SubscriptionService:
                 traffic_limit_bytes=(
                     settings.user_traffic_limit_bytes if apply_main_traffic_limit else None
                 ),
+                hwid_device_limit=bonus_device_limit,
                 include_uuid=False,
             )
 

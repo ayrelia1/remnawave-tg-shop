@@ -1,15 +1,17 @@
 import logging
 import math
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Optional, List, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import update, func, and_, or_, case
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import delete, update, func, and_, or_, case
 from sqlalchemy.orm import selectinload
 
 from config.settings import Settings
-from db.models import Payment
+from db.models import ActiveDiscount, Payment, PromoCode, PromoCodeActivation
 from .lte_dal import GIB, traffic_bytes
 
 
@@ -85,6 +87,105 @@ async def create_payment_record(session: AsyncSession,
         f"Payment record {new_payment.payment_id} created for user {new_payment.user_id}"
     )
     return new_payment
+
+
+class CheckoutOfferChanged(ValueError):
+    """The selected price or discount is no longer available."""
+
+
+@dataclass(frozen=True)
+class InvoiceDiscount:
+    payment_id: int
+    user_id: int
+    promo_code_id: int
+    discount_percentage: int
+    activated_at: datetime
+    expires_at: datetime
+
+
+async def claim_invoice_discount(session: AsyncSession, payment: Payment) -> Optional[InvoiceDiscount]:
+    """Commit this together with the pending payment, before contacting the provider."""
+    if not payment.discount_applied:
+        return None
+
+    now = datetime.now(timezone.utc)
+    # Only one competing checkout can delete the live reservation. The activation
+    # already counts towards the promo limit, so transferring it costs no extra use.
+    stmt = delete(ActiveDiscount).where(
+        ActiveDiscount.user_id == payment.user_id,
+        ActiveDiscount.expires_at > now,
+        ActiveDiscount.promo_code_id.in_(select(PromoCode.promo_code_id).where(
+            PromoCode.valid_until.is_(None) | (PromoCode.valid_until > now)
+        )),
+    ).returning(ActiveDiscount.user_id, ActiveDiscount.promo_code_id, ActiveDiscount.discount_percentage,
+                ActiveDiscount.activated_at, ActiveDiscount.expires_at)
+    row = (await session.execute(stmt.execution_options(synchronize_session="fetch"))).one_or_none()
+    if not row or (payment.promo_code_id and payment.promo_code_id != row.promo_code_id):
+        raise CheckoutOfferChanged("Discount reservation unavailable")
+    original = float(payment.original_amount)
+    expected = round(original - round(original * (row.discount_percentage / 100), 2), 2)
+    if payment.currency == "XTR":
+        expected = math.ceil(expected)
+    if expected != float(payment.amount):
+        raise CheckoutOfferChanged("Discount price changed")
+
+    payment.promo_code_id = row.promo_code_id
+    session.add(PromoCodeActivation(user_id=payment.user_id, promo_code_id=row.promo_code_id,
+                                    payment_id=payment.payment_id))
+    await session.flush()
+    return InvoiceDiscount(payment.payment_id, *row)
+
+
+async def restore_invoice_discount(session: AsyncSession, claim: InvoiceDiscount) -> None:
+    """Restore the original reservation when checkout did not issue an invoice."""
+    removed = await session.execute(delete(PromoCodeActivation).where(
+        PromoCodeActivation.user_id == claim.user_id,
+        PromoCodeActivation.promo_code_id == claim.promo_code_id,
+        PromoCodeActivation.payment_id == claim.payment_id,
+    ))
+    if not removed.rowcount:
+        return
+    expires = claim.expires_at
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if expires > datetime.now(timezone.utc):
+        # A different promo may have been activated while the provider was responding.
+        stmt = insert(ActiveDiscount).values(
+            user_id=claim.user_id, promo_code_id=claim.promo_code_id,
+            discount_percentage=claim.discount_percentage, activated_at=claim.activated_at,
+            expires_at=claim.expires_at,
+        ).on_conflict_do_nothing(index_elements=[ActiveDiscount.user_id])
+        if (await session.execute(stmt)).rowcount:
+            return
+    from .promo_code_dal import decrement_promo_code_usage
+    await decrement_promo_code_usage(session, claim.promo_code_id)
+
+
+async def save_invoice_reference(
+    session: AsyncSession, payment_id: int, reference: str, status: Optional[str] = None,
+) -> None:
+    """Do not overwrite a webhook that settled the payment before the creation response."""
+    current = await get_payment_by_db_id(session, payment_id, for_update=True)
+    if current is None:
+        raise ValueError("Missing payment")
+    if current.provider_payment_id and current.provider_payment_id != reference:
+        raise ValueError("Invoice identity mismatch")
+    if current.status.startswith("pending"):
+        await update_provider_payment_and_status(session, payment_id, reference, status or current.status)
+
+
+async def fail_invoice_creation(
+    session: AsyncSession, payment_id: int, claim: Optional[InvoiceDiscount],
+    *, status: Optional[str] = "failed_creation",
+) -> None:
+    """A webhook may have settled this payment while the provider or Telegram was responding."""
+    current = await get_payment_by_db_id(session, payment_id, for_update=True)
+    if current and current.status not in {"processing", "succeeded", "waiting_for_capture"}:
+        if claim:
+            await restore_invoice_discount(session, claim)
+        if status and (current.status.startswith("pending") or current.status == "active"):
+            await update_payment_status_by_db_id(session, payment_id, status)
+    await session.commit()
 
 
 async def _apply_base_amount(session: AsyncSession, payment: Payment) -> bool:
@@ -246,6 +347,13 @@ async def get_unconfirmed_provider_payment(
             Payment.user_id == user_id,
             Payment.provider == provider,
             Payment.status == f"pending_{provider}_unknown",
+            # A different promo can have the same price as an earlier failed attempt.
+            or_(Payment.discount_applied.is_(None), Payment.promo_code_id.in_(
+                select(ActiveDiscount.promo_code_id).where(
+                    ActiveDiscount.user_id == user_id,
+                    ActiveDiscount.expires_at > datetime.now(timezone.utc),
+                )
+            )),
             Payment.amount == amount,
             Payment.currency == currency,
             Payment.subscription_duration_months == (0 if product_type == "lte_topup" else months),

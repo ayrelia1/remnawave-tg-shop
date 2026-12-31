@@ -5,7 +5,6 @@ from typing import Optional
 from aiogram import F, Router, types
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.keyboards.inline.user_keyboards import get_payment_url_keyboard
 from bot.middlewares.i18n import JsonI18n
 from bot.utils.message_helpers import safe_edit_text
 from bot.services.panel_api_service import PanelApiService
@@ -17,6 +16,8 @@ router = Router(name="user_subscription_payments_platega_router")
 
 
 from bot.handlers.user.subscription.payments_subscription import (
+    answer_stale_offer,
+    deliver_payment_link,
     ensure_panel_available_or_alert,
     resolve_fiat_offer_price_for_user,
     parse_simple_offer,
@@ -97,18 +98,7 @@ async def pay_platega_callback_handler(
         return
 
     if abs(resolved_price_rub - callback_price_rub) > 0.01:
-        logging.warning(
-            "Platega: callback price mismatch for user %s, value=%s, mode=%s, callback=%.2f, resolved=%.2f",
-            user_id,
-            months,
-            sale_mode,
-            callback_price_rub,
-            resolved_price_rub,
-        )
-        try:
-            await callback.answer(get_text("error_try_again"), show_alert=True)
-        except Exception as exc:
-            logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_platega.py: %s", exc)
+        await answer_stale_offer(callback, get_text)
         return
 
     price_rub = resolved_price_rub
@@ -120,8 +110,6 @@ async def pay_platega_callback_handler(
     )
     currency_code = "RUB"
 
-    # Price is already discounted at payments_subscription.py stage
-    # Service will handle discount metadata if needed
     payment_record_payload = {
         "user_id": user_id,
         "amount": price_rub,
@@ -140,7 +128,12 @@ async def pay_platega_callback_handler(
 
     try:
         payment_record = await payment_dal.create_payment_record(session, payment_record_payload, settings=settings)
+        claim = await payment_dal.claim_invoice_discount(session, payment_record)
         await session.commit()
+    except payment_dal.CheckoutOfferChanged:
+        await session.rollback()
+        await answer_stale_offer(callback, get_text)
+        return
     except Exception as e_db_create:
         await session.rollback()
         logging.error(
@@ -166,107 +159,43 @@ async def pay_platega_callback_handler(
         }
     )
 
-    success, response_data = await platega_service.create_transaction(
-        payment_db_id=payment_record.payment_id,
-        user_id=user_id,
-        months=months,
-        amount=price_rub,
-        currency=currency_code,
-        description=payment_description,
-        payload=payload_meta,
-        promo_code_service=promo_code_service,
-        session=session,
-    )
-
-    if success:
-        transaction_id = response_data.get("transactionId") or response_data.get("id")
-        redirect_url = (
-            response_data.get("redirect")
-            or response_data.get("url")
-            or response_data.get("paymentUrl")
+    payment_id = payment_record.payment_id
+    delivered = False
+    try:
+        success, response_data = await platega_service.create_transaction(
+            payment_db_id=payment_id,
+            user_id=user_id,
+            months=months,
+            amount=price_rub,
+            currency=currency_code,
+            description=payment_description,
+            payload=payload_meta,
+            promo_code_service=promo_code_service,
+            session=session,
         )
-        provider_status = response_data.get("status", payment_record.status)
-
-        if transaction_id and redirect_url:
-            try:
-                await payment_dal.update_provider_payment_and_status(
-                    session,
-                    payment_record.payment_id,
-                    str(transaction_id),
-                    str(provider_status),
-                )
+        if success:
+            reference = response_data.get("transactionId") or response_data.get("id")
+            url = (response_data.get("redirect") or response_data.get("url")
+                   or response_data.get("paymentUrl")) if reference else None
+            if reference:
+                await payment_dal.save_invoice_reference(session, payment_id, str(reference), response_data.get("status"))
                 await session.commit()
-            except Exception as e_status:
-                await session.rollback()
-                logging.error(
-                    f"Platega: failed to store transaction id for payment {payment_record.payment_id}: {e_status}",
-                    exc_info=True,
+            if url:
+                delivered = await deliver_payment_link(
+                    callback.message, url, current_lang, i18n, get_text,
+                    back_callback=offer_back_callback(devices, months, sale_mode),
+                    discounted=bool(payment_record.discount_applied), sale_mode=sale_mode, months=months,
                 )
-
-            try:
-                await safe_edit_text(callback.message, 
-                    get_text(
-                        key="payment_link_message_traffic" if sale_mode == "lte_topup" else "payment_link_message",
-                        months=int(months),
-                        traffic_gb=human_value,
-                    ),
-                    reply_markup=get_payment_url_keyboard(
-                        redirect_url,
-                        current_lang,
-                        i18n,
-                        back_callback=offer_back_callback(devices, months, sale_mode),
-                        back_text_key="back_to_payment_methods_button",
-                    ),
-                    disable_web_page_preview=False,
-                )
-            except Exception as e_edit:
-                logging.warning(f"Platega: failed to display payment link ({e_edit}), sending new message.")
-                try:
-                    await callback.message.answer(
-                        get_text(
-                            key="payment_link_message_traffic" if sale_mode == "lte_topup" else "payment_link_message",
-                            months=int(months),
-                            traffic_gb=human_value,
-                        ),
-                        reply_markup=get_payment_url_keyboard(
-                            redirect_url,
-                            current_lang,
-                            i18n,
-                            back_callback=f"subscribe_period:{human_value}",
-                            back_text_key="back_to_payment_methods_button",
-                        ),
-                        disable_web_page_preview=False,
-                    )
-                except Exception as exc:
-                    logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_platega.py: %s", exc)
-            try:
-                await callback.answer()
-            except Exception as exc:
-                logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_platega.py: %s", exc)
-            return
-
-        logging.error(
-            "Platega: transaction created but missing transaction id or payment link for payment %s. Response: %s",
-            payment_record.payment_id,
-            response_data,
-        )
-
-    try:
-        await payment_dal.update_payment_status_by_db_id(
-            session,
-            payment_record.payment_id,
-            "failed_creation",
-        )
-        await session.commit()
-    except Exception as e_status:
+    except Exception as exc:
         await session.rollback()
-        logging.error(f"Platega: failed to mark payment {payment_record.payment_id} as failed_creation: {e_status}", exc_info=True)
+        logging.warning("Invoice %s could not be issued (%s)", payment_id, type(exc).__name__)
 
+    if not delivered:
+        await payment_dal.fail_invoice_creation(session, payment_id, claim)
     try:
-        await safe_edit_text(callback.message, get_text("error_payment_gateway"))
+        if delivered:
+            await callback.answer()
+        else:
+            await callback.answer(get_text("error_payment_gateway"), show_alert=True)
     except Exception as exc:
-        logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_platega.py: %s", exc)
-    try:
-        await callback.answer(get_text("error_payment_gateway"), show_alert=True)
-    except Exception as exc:
-        logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_platega.py: %s", exc)
+        logging.debug("Could not acknowledge invoice callback: %s", type(exc).__name__)

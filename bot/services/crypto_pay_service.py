@@ -68,48 +68,11 @@ class CryptoPayService:
         sale_mode: str = "subscription",
         promo_code_service=None,
         device_limit: Optional[int] = None,
-    ) -> Optional[str]:
+    ) -> Optional[tuple[str, int, Optional[payment_dal.InvoiceDiscount]]]:
         settings = self.settings
         if not self.configured or not self.client:
             logging.error("CryptoPayService not configured")
             return None
-
-        # Check for active discount to save metadata (price already discounted from previous step)
-        original_amount = None
-        discount_amount = None
-        promo_code_id = None
-
-        if promo_code_service:
-            from db.dal import active_discount_dal
-            active_discount = await active_discount_dal.get_active_discount(session, user_id)
-            if active_discount:
-                # Price is already discounted, calculate original price backwards
-                discount_pct = active_discount.discount_percentage
-                promo_code_id = active_discount.promo_code_id
-                denominator = 1 - discount_pct / 100
-                if denominator <= 0:
-                    fallback_original = (settings.traffic_packages.get(months) if sale_mode == "lte_topup"
-                                         else settings.get_plan_price(device_limit, int(months)))
-                    if fallback_original is not None:
-                        original_amount = fallback_original
-                        discount_amount = original_amount - amount
-                        logging.info(
-                            f"Recording {discount_pct}% discount for CryptoPay payment: "
-                            f"original {original_amount:.2f} -> final {amount}"
-                        )
-                    else:
-                        logging.warning(
-                            "CryptoPay discount %s%% has invalid denominator and no fallback price for months=%s.",
-                            discount_pct,
-                            months,
-                        )
-                else:
-                    original_amount = amount / denominator
-                    discount_amount = original_amount - amount
-                    logging.info(
-                        f"Recording {discount_pct}% discount for CryptoPay payment: "
-                        f"original {original_amount:.2f} -> final {amount}"
-                    )
 
         # Create pending payment in DB and commit to persist
         try:
@@ -118,8 +81,6 @@ class CryptoPayService:
                 {
                     "user_id": user_id,
                     "amount": amount,
-                    "original_amount": original_amount,
-                    "discount_applied": discount_amount,
                     "currency": settings.CRYPTOPAY_ASSET,
                     "status": "pending_cryptopay",
                     "description": description,
@@ -127,12 +88,15 @@ class CryptoPayService:
                     "product_type": sale_mode,
                     "purchase_value": months,
                     "provider": "cryptopay",
-                    "promo_code_id": promo_code_id,
                     "hwid_device_limit": device_limit if sale_mode != "lte_topup" else None,
                 },
                 settings=self.settings,
             )
+            claim = await payment_dal.claim_invoice_discount(session, payment_record)
             await session.commit()
+        except payment_dal.CheckoutOfferChanged:
+            await session.rollback()
+            raise
         except Exception as e_db_create:
             await session.rollback()
             logging.error(
@@ -140,15 +104,16 @@ class CryptoPayService:
                 exc_info=True,
             )
             return None
-        payload = json.dumps({
-            "user_id": str(user_id),
-            "subscription_months": str(months),
-            "payment_db_id": str(payment_record.payment_id),
-            "sale_mode": sale_mode,
-            "traffic_gb": str(months) if sale_mode == "lte_topup" else None,
-            "device_limit": str(device_limit) if (device_limit and sale_mode != "lte_topup") else None,
-        })
+        payment_id = payment_record.payment_id
         try:
+            payload = json.dumps({
+                "user_id": str(user_id),
+                "subscription_months": str(months),
+                "payment_db_id": str(payment_record.payment_id),
+                "sale_mode": sale_mode,
+                "traffic_gb": str(months) if sale_mode == "lte_topup" else None,
+                "device_limit": str(device_limit) if (device_limit and sale_mode != "lte_topup") else None,
+            })
             invoice = await self.client.create_invoice(
                 amount=amount,
                 currency_type=settings.CRYPTOPAY_CURRENCY_TYPE,
@@ -157,24 +122,17 @@ class CryptoPayService:
                 description=description,
                 payload=payload,
             )
-            try:
-                await payment_dal.update_provider_payment_and_status(
-                    session,
-                    payment_record.payment_id,
-                    str(invoice.invoice_id),
-                    str(invoice.status),
-                )
-                await session.commit()
-            except Exception as e_db_update:
-                await session.rollback()
-                logging.error(
-                    f"Failed to update cryptopay payment record {payment_record.payment_id}: {e_db_update}",
-                    exc_info=True,
-                )
-                return None
-            return invoice.bot_invoice_url
-        except Exception as e:
-            logging.error(f"CryptoPay invoice creation failed: {e}", exc_info=True)
+            if not invoice.bot_invoice_url or not invoice.invoice_id:
+                raise ValueError("Missing CryptoPay invoice link or id")
+            await payment_dal.save_invoice_reference(
+                session, payment_id, str(invoice.invoice_id), str(invoice.status),
+            )
+            await session.commit()
+            return invoice.bot_invoice_url, payment_id, claim
+        except Exception as exc:
+            await session.rollback()
+            await payment_dal.fail_invoice_creation(session, payment_id, claim)
+            logging.warning("CryptoPay invoice %s failed (%s)", payment_id, type(exc).__name__)
             return None
 
     async def _invoice_paid_handler(self, update: Update, app: web.Application):

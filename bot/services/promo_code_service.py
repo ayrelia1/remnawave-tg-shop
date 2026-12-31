@@ -378,11 +378,8 @@ class PromoCodeService:
         payment_id: int
     ) -> bool:
         """
-        Consume discount after successful payment.
-
-        The payment record is the source of truth. Even if the active reservation was
-        concurrently expired/cleared, we still record promo activation and reconcile
-        current_activations so successful discounted payments are always accounted for.
+        Reconcile pre-existing invoices that did not claim a discount at checkout.
+        Newly issued discounted invoices already own their activation.
         """
         payment_record = await payment_dal.get_payment_by_db_id(session, payment_id)
         if not payment_record:
@@ -408,6 +405,9 @@ class PromoCodeService:
         existing_activation = await promo_code_dal.get_user_activation_for_promo(
             session, promo_code_id, user_id
         )
+
+        if existing_activation and existing_activation.payment_id == payment_id:
+            return True
 
         activation_created = False
         if existing_activation:
@@ -444,9 +444,10 @@ class PromoCodeService:
             include_expired=True,
         )
 
-        # Reservation is best-effort cleanup at this point; payment success already happened.
+        # A late success can consume a restored reservation that is already counted.
+        consumed_reservation = False
         if active_discount and active_discount.promo_code_id == promo_code_id:
-            await active_discount_dal.clear_active_discount_if_matches(
+            consumed_reservation = await active_discount_dal.clear_active_discount_if_matches(
                 session,
                 user_id=user_id,
                 promo_code_id=promo_code_id,
@@ -467,7 +468,7 @@ class PromoCodeService:
 
         # If reservation was already expired/removed and we had to create activation now,
         # restore current_activations to match the successful payment.
-        if activation_created:
+        if activation_created and not consumed_reservation:
             await promo_code_dal.increment_promo_code_usage(
                 session,
                 promo_code_id,

@@ -73,10 +73,10 @@ async def safe_edit_text(
         text: str,
         reply_markup: Optional[InlineKeyboardMarkup] = None,
         parse_mode: str = "HTML",
-        disable_web_page_preview: bool = False) -> None:
+        disable_web_page_preview: bool = False) -> bool:
     """
     Edit a message's text. If the message is a photo (caption), uses edit_caption.
-    Falls back to sending a new message if both edits fail.
+    Return whether the text and keyboard were delivered, including via fallback.
     """
     try:
         await message.edit_text(
@@ -85,8 +85,10 @@ async def safe_edit_text(
             parse_mode=parse_mode,
             disable_web_page_preview=disable_web_page_preview,
         )
-        return
+        return True
     except TelegramBadRequest as e:
+        if "message is not modified" in str(e).lower():
+            return True
         if "there is no text in the message" in str(e).lower() or "message can't be edited" in str(e).lower():
             pass
         else:
@@ -98,9 +100,14 @@ async def safe_edit_text(
             reply_markup=reply_markup,
             parse_mode=parse_mode,
         )
+        return True
     except Exception as e2:
+        if isinstance(e2, TelegramBadRequest) and "message is not modified" in str(e2).lower():
+            return True
         logging.warning("safe_edit_text edit_caption also failed: %s", e2)
         try:
             await message.answer(text, reply_markup=reply_markup, parse_mode=parse_mode)
+            return True
         except Exception as e3:
             logging.error("safe_edit_text answer fallback failed: %s", e3)
+            return False

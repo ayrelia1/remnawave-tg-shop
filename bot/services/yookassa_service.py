@@ -3,6 +3,7 @@ import logging
 import asyncio
 from typing import Optional, Dict, Any, List
 
+from yookassa.domain.exceptions import BadRequestError, UnauthorizedError, ForbiddenError
 from yookassa import Configuration, Payment as YooKassaPayment
 from yookassa.domain.request.payment_request_builder import PaymentRequestBuilder
 from yookassa.domain.common.confirmation_type import ConfirmationType
@@ -68,10 +69,11 @@ class YooKassaService:
             save_payment_method: bool = False,
             payment_method_id: Optional[str] = None,
             capture: bool = True,
-            bind_only: bool = False) -> Optional[Dict[str, Any]]:
+            bind_only: bool = False,
+            report_rejection: bool = False) -> Optional[Dict[str, Any]]:
         if not self.configured:
             logging.error("YooKassa is not configured. Cannot create payment.")
-            return None
+            return {"creation_rejected": True} if report_rejection else None
 
         if not self.settings:
             logging.error(
@@ -209,6 +211,8 @@ class YooKassaService:
                 "payment_method": getattr(response, 'payment_method', None),
             }
         except Exception as e:
+            if report_rejection and isinstance(e, (BadRequestError, UnauthorizedError, ForbiddenError)):
+                return {"creation_rejected": True}
             logging.error(f"YooKassa payment creation failed: {e}",
                           exc_info=True)
             return None

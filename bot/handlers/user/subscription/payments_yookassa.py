@@ -6,7 +6,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.keyboards.inline.user_keyboards import (
     get_back_to_main_menu_markup,
-    get_payment_url_keyboard,
     get_yk_autopay_choice_keyboard,
     get_yk_saved_cards_keyboard,
 )
@@ -15,12 +14,14 @@ from bot.utils.message_helpers import safe_edit_text
 from bot.services.panel_api_service import PanelApiService
 from bot.services.yookassa_service import YooKassaService
 from config.settings import Settings
-from db.dal import payment_dal, user_billing_dal, active_discount_dal
+from db.dal import payment_dal, user_billing_dal
 
 router = Router(name="user_subscription_payments_yookassa_router")
 
 
 from bot.handlers.user.subscription.payments_subscription import (
+    answer_stale_offer,
+    deliver_payment_link,
     ensure_panel_available_or_alert,
     resolve_fiat_offer_price_for_user,
     parse_simple_offer,
@@ -63,6 +64,13 @@ def _format_saved_payment_method_title(get_text, network: Optional[str], last4: 
     return f"⭐ {title}" if is_default else title
 
 
+async def _show_checkout_error(message: types.Message, text: str) -> None:
+    try:
+        await safe_edit_text(message, text)
+    except Exception as exc:
+        logging.warning("Could not display YooKassa checkout error (%s)", type(exc).__name__)
+
+
 async def _initiate_yk_payment(
     callback: types.CallbackQuery,
     *,
@@ -88,42 +96,6 @@ async def _initiate_yk_payment(
     if not callback.message:
         return False
 
-    # Check for active discount to save metadata (price already discounted from previous step)
-    original_price = None
-    discount_amount = None
-    active_promo_code_id = None
-
-    if promo_code_service:
-        active_discount = await active_discount_dal.get_active_discount(session, user_id)
-        if active_discount:
-            # Price is already discounted, calculate original price backwards
-            discount_pct = active_discount.discount_percentage
-            active_promo_code_id = active_discount.promo_code_id
-            denominator = 1 - discount_pct / 100
-            if denominator <= 0:
-                fallback_original = (settings.traffic_packages.get(months) if sale_mode == "lte_topup"
-                                     else settings.get_plan_price(device_limit, int(months)))
-                if fallback_original is not None:
-                    original_price = fallback_original
-                    discount_amount = original_price - price_rub
-                    logging.info(
-                        f"Recording {discount_pct}% discount for YooKassa payment: "
-                        f"original {original_price:.2f} -> final {price_rub}"
-                    )
-                else:
-                    logging.warning(
-                        "YooKassa discount %s%% has invalid denominator and no fallback price for months=%s.",
-                        discount_pct,
-                        months,
-                    )
-            else:
-                original_price = price_rub / denominator
-                discount_amount = original_price - price_rub
-                logging.info(
-                    f"Recording {discount_pct}% discount for YooKassa payment: "
-                    f"original {original_price:.2f} -> final {price_rub}"
-                )
-
     payment_description = (
         get_text("payment_description_traffic", traffic_gb=_format_value(months))
         if sale_mode == "lte_topup"
@@ -131,26 +103,28 @@ async def _initiate_yk_payment(
     )
     payment_record_data = {
         "user_id": user_id,
-        "amount": price_rub,  # Discounted amount
-        "original_amount": original_price if discount_amount else None,  # NEW
-        "discount_applied": discount_amount,  # NEW
+        "amount": price_rub,
         "currency": currency_code_for_yk,
         "status": "pending_yookassa",
         "description": payment_description,
         "subscription_duration_months": int(months),
         "product_type": sale_mode,
         "purchase_value": months,
-        "promo_code_id": active_promo_code_id,  # NEW: Link to promo code
         "hwid_device_limit": device_limit if sale_mode != "lte_topup" else None,
     }
 
     db_payment_record = None
     try:
         db_payment_record = await payment_dal.create_payment_record(session, payment_record_data, settings=settings)
+        claim = await payment_dal.claim_invoice_discount(session, db_payment_record)
         await session.commit()
         logging.info(
             f"Payment record {db_payment_record.payment_id} created for user {user_id} with status 'pending_yookassa'."
         )
+    except payment_dal.CheckoutOfferChanged:
+        await session.rollback()
+        # The caller acknowledges the click without editing the original message.
+        return False
     except Exception as e_db_payment:
         await session.rollback()
         logging.error(
@@ -183,20 +157,38 @@ async def _initiate_yk_payment(
     if payment_method_id:
         yookassa_metadata["used_saved_payment_method_id"] = payment_method_id
 
-    receipt_email_for_yk = settings.YOOKASSA_DEFAULT_RECEIPT_EMAIL
+    payment_id = db_payment_record.payment_id
+    try:
+        receipt_email_for_yk = settings.YOOKASSA_DEFAULT_RECEIPT_EMAIL
 
-    payment_response_yk = await yookassa_service.create_payment(
-        amount=price_rub,
-        currency=currency_code_for_yk,
-        description=payment_description,
-        metadata=yookassa_metadata,
-        receipt_email=receipt_email_for_yk,
-        save_payment_method=save_payment_method,
-        payment_method_id=payment_method_id,
-    )
+        payment_response_yk = await yookassa_service.create_payment(
+            amount=price_rub,
+            currency=currency_code_for_yk,
+            description=payment_description,
+            metadata=yookassa_metadata,
+            receipt_email=receipt_email_for_yk,
+            save_payment_method=save_payment_method,
+            payment_method_id=payment_method_id,
+            report_rejection=bool(claim),
+        )
+    except Exception as exc:
+        logging.warning("YooKassa request %s failed (%s)", payment_id, type(exc).__name__)
+        payment_response_yk = None
 
-    if payment_response_yk and payment_response_yk.get("confirmation_url"):
-        pm = payment_response_yk.get("payment_method")
+    response = payment_response_yk if isinstance(payment_response_yk, dict) else {}
+    rejected = response.get("creation_rejected") or response.get("error") or response.get("status") == "canceled"
+    url = response.get("confirmation_url")
+    direct_charge = bool(payment_method_id and response.get("id") and not url and not rejected)
+    if rejected or not (url or direct_charge):
+        # A late success webhook must still be able to claim a timed-out request.
+        await payment_dal.fail_invoice_creation(
+            session, payment_id, claim, status="failed_creation" if rejected else None,
+        )
+        await _show_checkout_error(callback.message, get_text("error_payment_gateway"))
+        return False
+
+    if url:
+        pm = response.get("payment_method")
         try:
             if pm and pm.get("id"):
                 pm_type = pm.get("type")
@@ -239,138 +231,48 @@ async def _initiate_yk_payment(
         except Exception:
             await session.rollback()
             logging.exception("Failed to save YooKassa payment method preliminarily")
-        try:
-            await payment_dal.update_payment_status_by_db_id(
-                session,
-                payment_db_id=db_payment_record.payment_id,
-                new_status=payment_response_yk.get("status", "pending"),
-                yk_payment_id=payment_response_yk.get("id"),
-            )
-            if selected_method_internal_id is not None:
-                try:
-                    await user_billing_dal.set_user_default_payment_method(
-                        session, user_id, selected_method_internal_id
-                    )
-                except Exception:
-                    logging.exception("Failed to set default payment method after initiating payment")
-            await session.commit()
-        except Exception as e_db_update_ykid:
-            await session.rollback()
-            logging.error(
-                f"Failed to update payment record {db_payment_record.payment_id} with YK ID: {e_db_update_ykid}",
-                exc_info=True,
-            )
-            try:
-                await safe_edit_text(callback.message, get_text("error_payment_gateway_link_failed"))
-            except Exception as exc:
-                logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_yookassa.py: %s", exc)
-            return False
-
-        try:
-            await safe_edit_text(callback.message, 
-                get_text(
-                    key="payment_link_message_traffic" if sale_mode == "lte_topup" else "payment_link_message",
-                    months=int(months),
-                    traffic_gb=_format_value(months),
-                ),
-                reply_markup=get_payment_url_keyboard(
-                    payment_response_yk["confirmation_url"],
-                    current_lang,
-                    i18n,
-                    back_callback=back_callback,
-                    back_text_key="back_to_payment_methods_button",
-                ),
-                disable_web_page_preview=False,
-            )
-        except Exception as e_edit:
-            logging.warning(
-                f"Edit message for payment link failed: {e_edit}. Sending new one."
-            )
-            try:
-                await callback.message.answer(
-                    get_text(
-                        key="payment_link_message_traffic" if sale_mode == "lte_topup" else "payment_link_message",
-                        months=int(months),
-                        traffic_gb=_format_value(months),
-                    ),
-                    reply_markup=get_payment_url_keyboard(
-                        payment_response_yk["confirmation_url"],
-                        current_lang,
-                        i18n,
-                        back_callback=back_callback,
-                        back_text_key="back_to_payment_methods_button",
-                    ),
-                    disable_web_page_preview=False,
-                )
-            except Exception as exc:
-                logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_yookassa.py: %s", exc)
-        return True
-
-    if payment_response_yk and payment_method_id:
-        status_to_store = payment_response_yk.get("status", "pending")
-        try:
-            await payment_dal.update_payment_status_by_db_id(
-                session,
-                payment_db_id=db_payment_record.payment_id,
-                new_status=status_to_store,
-                yk_payment_id=payment_response_yk.get("id"),
-            )
-            if selected_method_internal_id is not None:
-                try:
-                    await user_billing_dal.set_user_default_payment_method(
-                        session, user_id, selected_method_internal_id
-                    )
-                except Exception:
-                    logging.exception("Failed to set default payment method after saved-card payment start")
-            await session.commit()
-        except Exception as e_db_update_saved:
-            await session.rollback()
-            logging.error(
-                f"Failed to update saved-card payment record {db_payment_record.payment_id}: {e_db_update_saved}",
-                exc_info=True,
-            )
-            try:
-                await safe_edit_text(callback.message, get_text("error_payment_gateway"))
-            except Exception as exc:
-                logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_yookassa.py: %s", exc)
-            return False
-
-        message_text = get_text("yookassa_autopay_charge_initiated")
-        try:
-            await safe_edit_text(callback.message, 
-                message_text,
-                reply_markup=get_back_to_main_menu_markup(current_lang, i18n),
-            )
-        except Exception as e_edit:
-            logging.warning(f"Failed to notify about saved-card charge start: {e_edit}")
-            try:
-                await callback.message.answer(
-                    message_text,
-                    reply_markup=get_back_to_main_menu_markup(current_lang, i18n),
-                )
-            except Exception as exc:
-                logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_yookassa.py: %s", exc)
-        return True
-
     try:
-        await payment_dal.update_payment_status_by_db_id(
-            session, db_payment_record.payment_id, "failed_creation"
-        )
+        current = await payment_dal.get_payment_by_db_id(session, payment_id, for_update=True)
+        if current and current.status.startswith("pending"):
+            await payment_dal.update_payment_status_by_db_id(
+                session, payment_db_id=payment_id, new_status=response.get("status", "pending"),
+                yk_payment_id=response.get("id"),
+            )
+        if selected_method_internal_id is not None:
+            await user_billing_dal.set_user_default_payment_method(session, user_id, selected_method_internal_id)
         await session.commit()
-    except Exception as e_db_fail_create:
-        await session.rollback()
-        logging.error(
-            f"Additionally failed to update payment record to 'failed_creation': {e_db_fail_create}",
-            exc_info=True,
-        )
-    logging.error(
-        f"Failed to create payment in YooKassa for user {user_id}, payment_db_id {db_payment_record.payment_id}. Response: {payment_response_yk}"
-    )
-    try:
-        await safe_edit_text(callback.message, get_text("error_payment_gateway"))
     except Exception as exc:
-        logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_yookassa.py: %s", exc)
-    return False
+        await session.rollback()
+        logging.warning("Failed to store YooKassa payment %s (%s)", payment_id, type(exc).__name__)
+        if not direct_charge:
+            await payment_dal.fail_invoice_creation(session, payment_id, claim, status=None)
+            await _show_checkout_error(callback.message, get_text("error_payment_gateway_link_failed"))
+            return False
+
+    if direct_charge:
+        # The provider has accepted a charge. Its notification is not a payment link.
+        message_text = get_text("yookassa_autopay_charge_initiated")
+        if claim:
+            message_text += "\n\n" + get_text("discount_invoice_used")
+        try:
+            await safe_edit_text(callback.message, message_text,
+                                 reply_markup=get_back_to_main_menu_markup(current_lang, i18n))
+        except Exception as exc:
+            logging.warning("Could not notify about card payment %s (%s)", payment_id, type(exc).__name__)
+        return True
+
+    try:
+        delivered = await deliver_payment_link(
+            callback.message, url, current_lang, i18n, get_text, back_callback=back_callback,
+            discounted=bool(claim), sale_mode=sale_mode, months=months,
+        )
+    except Exception as exc:
+        logging.warning("Could not send YooKassa invoice %s (%s)", payment_id, type(exc).__name__)
+        delivered = False
+    if not delivered:
+        await payment_dal.fail_invoice_creation(session, payment_id, claim, status=None)
+        await _show_checkout_error(callback.message, get_text("error_payment_gateway_link_failed"))
+    return delivered
 
 
 @router.callback_query(F.data.startswith("pay_yk:"))
@@ -444,18 +346,7 @@ async def pay_yk_callback_handler(callback: types.CallbackQuery, settings: Setti
         return
 
     if abs(resolved_price_rub - callback_price_rub) > 0.01:
-        logging.warning(
-            "YooKassa: callback price mismatch for user %s, value=%s, mode=%s, callback=%.2f, resolved=%.2f",
-            user_id,
-            months,
-            sale_mode,
-            callback_price_rub,
-            resolved_price_rub,
-        )
-        try:
-            await callback.answer(get_text("error_try_again"), show_alert=True)
-        except Exception as exc:
-            logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_yookassa.py: %s", exc)
+        await answer_stale_offer(callback, get_text)
         return
 
     price_rub = resolved_price_rub
@@ -607,18 +498,7 @@ async def pay_yk_new_card_handler(callback: types.CallbackQuery, settings: Setti
         return
 
     if abs(resolved_price_rub - callback_price_rub) > 0.01:
-        logging.warning(
-            "YooKassa: callback price mismatch in new-card flow, user=%s, value=%s, mode=%s, callback=%.2f, resolved=%.2f",
-            user_id,
-            months,
-            sale_mode,
-            callback_price_rub,
-            resolved_price_rub,
-        )
-        try:
-            await callback.answer(get_text("error_try_again"), show_alert=True)
-        except Exception as exc:
-            logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_yookassa.py: %s", exc)
+        await answer_stale_offer(callback, get_text)
         return
 
     price_rub = resolved_price_rub
@@ -733,18 +613,7 @@ async def pay_yk_saved_list_handler(callback: types.CallbackQuery, settings: Set
         return
 
     if abs(resolved_price_rub - callback_price_rub) > 0.01:
-        logging.warning(
-            "YooKassa: callback price mismatch in saved-list flow, user=%s, value=%s, mode=%s, callback=%.2f, resolved=%.2f",
-            user_id,
-            months,
-            sale_mode,
-            callback_price_rub,
-            resolved_price_rub,
-        )
-        try:
-            await callback.answer(get_text("error_try_again"), show_alert=True)
-        except Exception as exc:
-            logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_yookassa.py: %s", exc)
+        await answer_stale_offer(callback, get_text)
         return
 
     price_rub = resolved_price_rub
@@ -936,18 +805,7 @@ async def pay_yk_use_saved_handler(callback: types.CallbackQuery, settings: Sett
         return
 
     if abs(resolved_price_rub - callback_price_rub) > 0.01:
-        logging.warning(
-            "YooKassa: callback price mismatch in use-saved flow, user=%s, value=%s, mode=%s, callback=%.2f, resolved=%.2f",
-            user_id,
-            months,
-            sale_mode,
-            callback_price_rub,
-            resolved_price_rub,
-        )
-        try:
-            await callback.answer(get_text("error_try_again"), show_alert=True)
-        except Exception as exc:
-            logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_yookassa.py: %s", exc)
+        await answer_stale_offer(callback, get_text)
         return
 
     try:

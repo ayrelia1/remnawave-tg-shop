@@ -5,12 +5,13 @@ from aiogram import F, Router, types
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.handlers.user.subscription.payments_subscription import (
+    answer_stale_offer,
+    deliver_payment_link,
     ensure_panel_available_or_alert,
     offer_back_callback,
     parse_simple_offer,
     resolve_fiat_offer_price_for_user,
 )
-from bot.keyboards.inline.user_keyboards import get_payment_url_keyboard
 from bot.middlewares.i18n import JsonI18n
 from bot.services.cispay_service import CisPayService
 from bot.services.panel_api_service import PanelApiService
@@ -113,20 +114,7 @@ async def pay_cispay_callback_handler(
         return
 
     if abs(resolved_price_rub - callback_price_rub) > 0.01:
-        logging.warning(
-            "cisPay: callback price mismatch for user %s, value=%s, mode=%s, callback=%.2f, resolved=%.2f",
-            user_id,
-            months,
-            sale_mode,
-            callback_price_rub,
-            resolved_price_rub,
-        )
-        try:
-            await callback.answer(get_text("error_try_again"), show_alert=True)
-        except Exception as exc:
-            logging.debug(
-                "Suppressed exception in payments_cispay.py: %s", exc
-            )
+        await answer_stale_offer(callback, get_text)
         return
 
     price_rub = resolved_price_rub
@@ -159,7 +147,12 @@ async def pay_cispay_callback_handler(
         payment_record = await payment_dal.create_payment_record(
             session, payment_record_payload, settings=settings
         )
+        claim = await payment_dal.claim_invoice_discount(session, payment_record)
         await session.commit()
+    except payment_dal.CheckoutOfferChanged:
+        await session.rollback()
+        await answer_stale_offer(callback, get_text)
+        return
     except Exception as exc:
         await session.rollback()
         logging.error(
@@ -179,112 +172,41 @@ async def pay_cispay_callback_handler(
             )
         return
 
-    success, response_data = await cispay_service.create_payment(
-        payment_db_id=payment_record.payment_id,
-        user_id=user_id,
-        months=months,
-        amount=price_rub,
-        currency="RUB",
-        description=payment_description,
-        promo_code_service=promo_code_service,
-        session=session,
-    )
-
-    if success:
-        transaction_id = response_data.get("id")
-        payment_url = response_data.get("payment_url")
-        if transaction_id and payment_url:
-            try:
-                await payment_dal.update_provider_payment_and_status(
-                    session,
-                    payment_record.payment_id,
-                    str(transaction_id),
-                    "pending_cispay",
-                )
-                await session.commit()
-            except Exception as exc:
-                await session.rollback()
-                logging.error(
-                    "cisPay: failed to store transaction id for payment %s: %s",
-                    payment_record.payment_id,
-                    exc,
-                    exc_info=True,
-                )
-
-            message_key = (
-                "payment_link_message_traffic"
-                if sale_mode == "lte_topup"
-                else "payment_link_message"
-            )
-            keyboard = get_payment_url_keyboard(
-                payment_url,
-                current_lang,
-                i18n,
-                back_callback=offer_back_callback(devices, months, sale_mode),
-                back_text_key="back_to_payment_methods_button",
-            )
-            try:
-                await safe_edit_text(
-                    callback.message,
-                    get_text(
-                        message_key,
-                        months=int(months),
-                        traffic_gb=human_value,
-                    ),
-                    reply_markup=keyboard,
-                    disable_web_page_preview=False,
-                )
-            except Exception as exc:
-                logging.warning(
-                    "cisPay: failed to display payment link (%s), sending new message.",
-                    exc,
-                )
-                try:
-                    await callback.message.answer(
-                        get_text(
-                            message_key,
-                            months=int(months),
-                            traffic_gb=human_value,
-                        ),
-                        reply_markup=keyboard,
-                        disable_web_page_preview=False,
-                    )
-                except Exception as notify_exc:
-                    logging.debug(
-                        "Suppressed exception in payments_cispay.py: %s",
-                        notify_exc,
-                    )
-            try:
-                await callback.answer()
-            except Exception as exc:
-                logging.debug(
-                    "Suppressed exception in payments_cispay.py: %s", exc
-                )
-            return
-
-        logging.error(
-            "cisPay: payment created but missing transaction id or payment URL for payment %s",
-            payment_record.payment_id,
-        )
-
+    payment_id = payment_record.payment_id
+    delivered = False
     try:
-        await payment_dal.update_payment_status_by_db_id(
-            session,
-            payment_record.payment_id,
-            "failed_creation",
+        success, response_data = await cispay_service.create_payment(
+            payment_db_id=payment_id,
+            user_id=user_id,
+            months=months,
+            amount=price_rub,
+            currency="RUB",
+            description=payment_description,
+            promo_code_service=promo_code_service,
+            session=session,
         )
-        await session.commit()
+        if success:
+            reference = response_data.get("id")
+            url = response_data.get("payment_url") if reference else None
+            if reference:
+                await payment_dal.save_invoice_reference(session, payment_id, str(reference), "pending_cispay")
+                await session.commit()
+            if url:
+                delivered = await deliver_payment_link(
+                    callback.message, url, current_lang, i18n, get_text,
+                    back_callback=offer_back_callback(devices, months, sale_mode),
+                    discounted=bool(payment_record.discount_applied), sale_mode=sale_mode, months=months,
+                )
     except Exception as exc:
         await session.rollback()
-        logging.error(
-            "cisPay: failed to mark payment %s as failed_creation: %s",
-            payment_record.payment_id,
-            exc,
-            exc_info=True,
-        )
+        logging.warning("Invoice %s could not be issued (%s)", payment_id, type(exc).__name__)
 
+    if not delivered:
+        await payment_dal.fail_invoice_creation(session, payment_id, claim)
     try:
-        await safe_edit_text(callback.message, get_text("error_payment_gateway"))
-        await callback.answer(get_text("error_payment_gateway"), show_alert=True)
+        if delivered:
+            await callback.answer()
+        else:
+            await callback.answer(get_text("error_payment_gateway"), show_alert=True)
     except Exception as exc:
-        logging.debug("Suppressed exception in payments_cispay.py: %s", exc)
+        logging.debug("Could not acknowledge invoice callback: %s", type(exc).__name__)

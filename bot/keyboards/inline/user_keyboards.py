@@ -464,7 +464,8 @@ def get_payment_url_keyboard(payment_url: str,
                              lang: str,
                              i18n_instance,
                              back_callback: Optional[str] = None,
-                             back_text_key: str = "back_to_main_menu_button"
+                             back_text_key: str = "back_to_main_menu_button",
+                             *, discounted: bool = False,
                              ) -> InlineKeyboardMarkup:
     _ = lambda key, **kwargs: i18n_instance.gettext(lang, key, **kwargs)
     builder = InlineKeyboardBuilder()
@@ -473,6 +474,8 @@ def get_payment_url_keyboard(payment_url: str,
         url=payment_url,
         icon_custom_emoji_id=PREMIUM_EMOJI_PAY,
     )
+    if discounted:
+        return builder.as_markup()
     if back_callback:
         builder.button(
             text=_(key=back_text_key),

@@ -1,6 +1,9 @@
 """Billing and network-access regressions without contacting a real panel."""
 
+import asyncio
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -10,8 +13,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from bot.services.lte_service import LteService
+from bot.services.promo_code_service import PromoCodeService
+from bot.services.stars_service import StarsService
+from bot.keyboards.inline.user_keyboards import get_payment_url_keyboard
 from bot.services.subscription_service import SubscriptionService
 from db.dal import lte_dal, payment_dal
+from db.models import ActiveDiscount, PromoCode, PromoCodeActivation
 from db.models import Base, User, LteAccount, Subscription, CurrencyRate, Payment
 
 GIB = 2**30
@@ -243,6 +250,26 @@ async def test_renewal_restores_ordinary_squads_without_changing_unmanaged_lte(f
         "custom", "foreign", "foreign-new", *(["lte"] if lte_present else [])}
 
 
+@pytest.mark.parametrize("remaining_days,expected_limit", [(None, 2), (-1, 2), (7, 10)])
+async def test_bonus_device_limit_in_database_and_panel(flow, remaining_days, expected_limit):
+    flow.panel.user["hwidDeviceLimit"] = 10
+    flow.settings.USER_HWID_DEVICE_LIMIT = 5
+    async with flow.factory() as session:
+        if remaining_days is not None:
+            session.add(Subscription(
+                user_id=1, panel_user_uuid="42", panel_subscription_uuid="short",
+                end_date=datetime.now(timezone.utc) + timedelta(days=remaining_days),
+                is_active=True, hwid_device_limit=10,
+            ))
+            await session.commit()
+        await flow.subscription.extend_active_subscription_days(session, 1, 3, "promo code bonus")
+        await session.commit()
+        assert (await session.scalars(select(Subscription.hwid_device_limit))).one() == expected_limit
+    assert flow.panel.user["hwidDeviceLimit"] == expected_limit
+    if remaining_days == 7:
+        assert "hwidDeviceLimit" not in flow.panel.updates[-1]
+
+
 async def test_bonus_restores_ordinary_squads_without_reenabling_exhausted_lte(flow):
     flow.settings.parsed_user_squad_uuids = ["foreign", "foreign-new", "lte"]
     flow.panel.user["activeInternalSquads"] = ["custom", "lte"]
@@ -364,3 +391,149 @@ async def test_device_tier_switch_keeps_day_conversion_and_lte_does_not_depend_o
         assert account.used_bytes == 0
         assert abs((result["end_date"] - preview["projected_end_date"]).total_seconds()) < 2
         assert flow.panel.updates[-1]["hwidDeviceLimit"] == 10
+
+
+async def reserve_discount(session):
+    promo = PromoCode(promo_code_id=17, code="SALE", promo_type="discount", discount_percentage=50,
+                      max_activations=1, current_activations=1, created_by_admin_id=1)
+    session.add(promo)
+    await session.flush()
+    session.add(ActiveDiscount(user_id=1, promo_code_id=promo.promo_code_id, discount_percentage=50,
+                               expires_at=datetime.now(timezone.utc) + timedelta(minutes=10)))
+    await session.commit()
+
+
+@pytest.mark.parametrize("product,value,devices,amount", [
+    ("subscription", 3, 5, 250), ("lte_topup", 25, None, 50),
+])
+async def test_invoice_owns_discount_before_provider_call(flow, product, value, devices, amount):
+    async with flow.factory() as session:
+        await reserve_discount(session)
+        data = dict(user_id=1, amount=amount, currency="RUB", status="pending_platega",
+                    product_type=product, purchase_value=value, hwid_device_limit=devices)
+        payment = await payment_dal.create_payment_record(session, data, settings=flow.settings)
+        claim = await payment_dal.claim_invoice_discount(session, payment)
+        await session.commit()
+        assert claim and payment.promo_code_id == claim.promo_code_id == 17
+        assert claim.discount_percentage == 50
+        assert await session.get(ActiveDiscount, 1) is None
+        assert (await session.scalar(select(PromoCodeActivation))).payment_id == payment.payment_id
+        assert (await session.scalar(select(PromoCode))).current_activations == 1
+
+    async with flow.factory() as session:
+        duplicate = await payment_dal.create_payment_record(session, data, settings=flow.settings)
+        with pytest.raises(ValueError, match="Discount"):
+            await payment_dal.claim_invoice_discount(session, duplicate)
+        await session.rollback()
+        await payment_dal.restore_invoice_discount(session, claim)
+        await session.commit()
+        assert await session.get(ActiveDiscount, 1)
+        assert not await session.scalar(select(PromoCodeActivation))
+        assert (await session.scalar(select(PromoCode))).current_activations == 1
+
+
+async def test_discounted_payment_fulfilled_without_second_activation(flow):
+    async with flow.factory() as session:
+        await reserve_discount(session)
+        promo = await session.scalar(select(PromoCode))
+        promo.max_activations = 20
+        payment = await invoice(session, amount=250)
+        await payment_dal.claim_invoice_discount(session, payment)
+        await session.commit()
+        result = await flow.subscription.activate_subscription(
+            session, 1, 3, 250, payment.payment_id, provider="test",
+            promo_code_id_from_payment=payment.promo_code_id,
+        )
+        await session.commit()
+        assert result["device_limit"] == 5
+        await session.refresh(promo)
+        assert promo.current_activations == 1
+        assert (await session.scalars(select(PromoCodeActivation.payment_id))).one() == payment.payment_id
+
+
+@pytest.mark.parametrize("failure", [None, "rejected", "rate_limit", "timeout"])
+async def test_stars_invoice_discount_outcomes(flow, failure):
+    from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+
+    flow.settings.STARS_PROVIDER_TOKEN = ""
+    flow.bot.send_invoice = AsyncMock()
+    service = StarsService(flow.bot, flow.settings, flow.subscription.i18n, flow.subscription, None)
+    promos = PromoCodeService(flow.settings, flow.subscription, flow.bot, flow.subscription.i18n)
+    if failure == "rejected":
+        flow.bot.send_invoice.side_effect = TelegramBadRequest(method=None, message="Rejected")
+    elif failure == "rate_limit":
+        flow.bot.send_invoice.side_effect = TelegramRetryAfter(method=None, message="Rate limited", retry_after=5)
+    elif failure == "timeout":
+        flow.bot.send_invoice.side_effect = TimeoutError()
+    async with flow.factory() as session:
+        await reserve_discount(session)
+        payment_id = await service.create_invoice(
+            session, 1, 25, 50, "Traffic", sale_mode="lte_topup", promo_code_service=promos,
+            discount_note="Used once",
+        )
+        assert bool(payment_id) == (failure is None)
+        assert flow.bot.send_invoice.await_args.kwargs["description"].endswith("Used once")
+        assert bool(await session.get(ActiveDiscount, 1)) == bool(failure)
+        assert bool(await session.scalar(select(PromoCodeActivation))) == (failure is None)
+        if failure:
+            flow.bot.send_invoice.side_effect = None
+            assert await service.create_invoice(
+                session, 1, 25, 50, "Traffic", sale_mode="lte_topup", promo_code_service=promos,
+            )
+            assert await session.get(ActiveDiscount, 1) is None
+            assert (await session.scalar(select(PromoCode))).current_activations == 1
+        else:
+            with pytest.raises(payment_dal.CheckoutOfferChanged):
+                await service.create_invoice(
+                    session, 1, 25, 50, "Traffic", sale_mode="lte_topup", promo_code_service=promos,
+                )
+            flow.bot.send_invoice.assert_awaited_once()
+
+
+def test_only_discount_invoices_hide_back_button():
+    i18n = SimpleNamespace(gettext=lambda lang, key: key)
+    for discounted in (False, True):
+        keyboard = get_payment_url_keyboard("https://example.test", "en", i18n,
+                                            back_callback="back", discounted=discounted)
+        assert len(keyboard.inline_keyboard) == (1 if discounted else 2)
+        assert keyboard.inline_keyboard[0][0].url == "https://example.test"
+
+
+async def test_two_checkouts_cannot_claim_one_discount(flow):
+    # A file-backed database gives each contender an independent connection.
+    with TemporaryDirectory(dir=".") as directory:
+        path = Path(directory).resolve().as_posix()
+        engine = create_async_engine(f"sqlite+aiosqlite:///{path}/checkout.db")
+        factory = async_sessionmaker(engine, expire_on_commit=False, info={"settings": flow.settings})
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with factory() as session:
+                session.add(User(user_id=1, panel_user_uuid="42", language_code="ru"))
+                await reserve_discount(session)
+                first = await invoice(session, amount=250)
+                second = await invoice(session, amount=250)
+                await session.commit()
+
+            ready = asyncio.Barrier(2)
+
+            async def checkout(payment_id):
+                async with factory() as session:
+                    payment = await session.get(Payment, payment_id)
+                    await ready.wait()
+                    try:
+                        await payment_dal.claim_invoice_discount(session, payment)
+                    except ValueError as exc:
+                        await session.rollback()
+                        return str(exc)
+                    await session.commit()
+                    return True
+
+            outcomes = await asyncio.gather(checkout(first.payment_id), checkout(second.payment_id))
+            assert True in outcomes and "Discount reservation unavailable" in outcomes
+            async with factory() as session:
+                assert (await session.scalars(select(PromoCodeActivation.payment_id))).one() in {
+                    first.payment_id, second.payment_id,
+                }
+        finally:
+            await engine.dispose()

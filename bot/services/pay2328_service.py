@@ -222,59 +222,6 @@ class Pay2328Service:
         except (ValueError, ArithmeticError, AttributeError):
             return False, {"message": "invalid_invoice"}
 
-        # Mirrors the other gateways: the price arriving here is already
-        # discounted, so the original is reconstructed only to store metadata.
-        original_amount = None
-        discount_amount = None
-        promo_code_id = None
-
-        if promo_code_service and session:
-            from db.dal import active_discount_dal
-
-            active_discount = await active_discount_dal.get_active_discount(session, user_id)
-            if active_discount:
-                discount_pct = active_discount.discount_percentage
-                promo_code_id = active_discount.promo_code_id
-                denominator = 1 - discount_pct / 100
-                if denominator <= 0:
-                    issued = await payment_dal.get_payment_by_db_id(session, payment_db_id)
-                    fallback_original = getattr(issued, "original_amount", None)
-                    if fallback_original is not None:
-                        original_amount = fallback_original
-                        discount_amount = original_amount - amount
-                    else:
-                        logging.warning(
-                            "2328 discount %s%% has invalid denominator and no fallback price for months=%s.",
-                            discount_pct,
-                            months,
-                        )
-                else:
-                    original_amount = amount / denominator
-                    discount_amount = original_amount - amount
-
-                if original_amount is not None:
-                    logging.info(
-                        "Recording %s%% discount for 2328 payment: original %.2f -> final %s",
-                        discount_pct,
-                        original_amount,
-                        amount,
-                    )
-                    try:
-                        await payment_dal.update_payment_discount_info(
-                            session,
-                            payment_db_id,
-                            original_amount,
-                            discount_amount,
-                            promo_code_id,
-                        )
-                        await session.commit()
-                    except Exception as e_update:
-                        logging.warning(
-                            "2328: failed to update discount metadata for payment %s: %s",
-                            payment_db_id,
-                            e_update,
-                        )
-
         body: Dict[str, Any] = {
             "amount": format(invoice_amount, ".2f"),
             "currency": currency.upper(),

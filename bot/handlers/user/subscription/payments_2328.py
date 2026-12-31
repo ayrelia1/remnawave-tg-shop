@@ -4,7 +4,6 @@ from typing import Optional
 from aiogram import F, Router, types
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.keyboards.inline.user_keyboards import get_payment_url_keyboard
 from bot.middlewares.i18n import JsonI18n
 from bot.utils.message_helpers import safe_edit_text
 from bot.services.panel_api_service import PanelApiService
@@ -16,6 +15,8 @@ router = Router(name="user_subscription_payments_pay2328_router")
 
 
 from bot.handlers.user.subscription.payments_subscription import (
+    answer_stale_offer,
+    deliver_payment_link,
     ensure_panel_available_or_alert,
     resolve_fiat_offer_price_for_user,
     parse_simple_offer,
@@ -97,18 +98,7 @@ async def pay_2328_callback_handler(
         return
 
     if abs(resolved_price_rub - callback_price_rub) > 0.01:
-        logging.warning(
-            "2328: callback price mismatch for user %s, value=%s, mode=%s, callback=%.2f, resolved=%.2f",
-            user_id,
-            months,
-            sale_mode,
-            callback_price_rub,
-            resolved_price_rub,
-        )
-        try:
-            await callback.answer(get_text("error_try_again"), show_alert=True)
-        except Exception as exc:
-            logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_2328.py: %s", exc)
+        await answer_stale_offer(callback, get_text)
         return
 
     price_rub = resolved_price_rub
@@ -120,8 +110,6 @@ async def pay_2328_callback_handler(
     )
     currency_code = "RUB"
 
-    # Price is already discounted at payments_subscription.py stage;
-    # the service records the discount metadata.
     payment_record_payload = {
         "user_id": user_id,
         "amount": price_rub,
@@ -148,9 +136,14 @@ async def pay_2328_callback_handler(
             lte_traffic_bytes=(int(months * 2**30) if sale_mode == "lte_topup" else None),
         )
         is_retry = payment_record is not None
-        if not payment_record:
+        if not is_retry:
             payment_record = await payment_dal.create_payment_record(session, payment_record_payload, settings=settings)
+        claim = await payment_dal.claim_invoice_discount(session, payment_record)
         await session.commit()
+    except payment_dal.CheckoutOfferChanged:
+        await session.rollback()
+        await answer_stale_offer(callback, get_text)
+        return
     except Exception as e_db_create:
         await session.rollback()
         logging.error(
@@ -167,112 +160,46 @@ async def pay_2328_callback_handler(
             logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_2328.py: %s", exc)
         return
 
-    success, response_data = await pay2328_service.create_invoice(
-        payment_db_id=payment_record.payment_id,
-        user_id=user_id,
-        months=months,
-        amount=price_rub,
-        currency=currency_code,
-        description=payment_record.description or payment_description,
-        promo_code_service=None if is_retry else promo_code_service,
-        session=session,
-    )
-
-    if success:
-        invoice_uuid = response_data.get("uuid")
-        payment_url = response_data.get("url")
-
-        if invoice_uuid and payment_url:
-            try:
-                # A fast webhook can settle the payment before this response is saved.
-                current = await payment_dal.get_payment_by_db_id(
-                    session, payment_record.payment_id, for_update=True,
-                )
-                if current and current.provider == "2328" and current.status in {
-                    "pending_2328", "pending_2328_unknown",
-                }:
-                    if current.provider_payment_id and current.provider_payment_id != str(invoice_uuid):
-                        raise ValueError("2328 invoice identity mismatch")
-                    await payment_dal.update_provider_payment_and_status(
-                        session, current.payment_id, str(invoice_uuid), "pending_2328",
-                    )
+    payment_id = payment_record.payment_id
+    delivered = False
+    uncertain = True
+    try:
+        success, response_data = await pay2328_service.create_invoice(
+            payment_db_id=payment_id,
+            user_id=user_id,
+            months=months,
+            amount=price_rub,
+            currency=currency_code,
+            description=payment_record.description or payment_description,
+            promo_code_service=None if is_retry else promo_code_service,
+            session=session,
+        )
+        uncertain = bool(response_data.get("uncertain"))
+        if success:
+            reference = response_data.get("uuid")
+            url = response_data.get("url") if reference else None
+            if reference:
+                await payment_dal.save_invoice_reference(session, payment_id, str(reference), "pending_2328")
                 await session.commit()
-            except Exception as e_status:
-                await session.rollback()
-                logging.error(
-                    f"2328: failed to store invoice uuid for payment {payment_record.payment_id}: {e_status}",
-                    exc_info=True,
+            if url:
+                delivered = await deliver_payment_link(
+                    callback.message, url, current_lang, i18n, get_text,
+                    back_callback=offer_back_callback(devices, months, sale_mode),
+                    discounted=bool(payment_record.discount_applied), sale_mode=sale_mode, months=months,
                 )
-
-            message_text = get_text(
-                key="payment_link_message_traffic" if sale_mode == "lte_topup" else "payment_link_message",
-                months=int(months),
-                traffic_gb=human_value,
-            )
-            try:
-                await safe_edit_text(
-                    callback.message,
-                    message_text,
-                    reply_markup=get_payment_url_keyboard(
-                        payment_url,
-                        current_lang,
-                        i18n,
-                        back_callback=offer_back_callback(devices, months, sale_mode),
-                        back_text_key="back_to_payment_methods_button",
-                    ),
-                    disable_web_page_preview=False,
-                )
-            except Exception as e_edit:
-                logging.warning(f"2328: failed to display payment link ({e_edit}), sending new message.")
-                try:
-                    await callback.message.answer(
-                        message_text,
-                        reply_markup=get_payment_url_keyboard(
-                            payment_url,
-                            current_lang,
-                            i18n,
-                            back_callback=offer_back_callback(devices, months, sale_mode),
-                            back_text_key="back_to_payment_methods_button",
-                        ),
-                        disable_web_page_preview=False,
-                    )
-                except Exception as exc:
-                    logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_2328.py: %s", exc)
-            try:
-                await callback.answer()
-            except Exception as exc:
-                logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_2328.py: %s", exc)
-            return
-
-        logging.error(
-            "2328: invoice created but missing uuid or payment link for payment %s",
-            payment_record.payment_id,
-        )
-
-    try:
-        current = await payment_dal.get_payment_by_db_id(
-            session, payment_record.payment_id, for_update=True,
-        )
-        if current and current.provider == "2328" and current.status in {
-            "pending_2328", "pending_2328_unknown",
-        }:
-            await payment_dal.update_payment_status_by_db_id(
-                session, current.payment_id,
-                "pending_2328_unknown" if response_data.get("uncertain") else "failed_creation",
-            )
-        await session.commit()
-    except Exception as e_status:
+    except Exception as exc:
         await session.rollback()
-        logging.error(
-            f"2328: failed to mark payment {payment_record.payment_id} as failed_creation: {e_status}",
-            exc_info=True,
-        )
+        logging.warning("Invoice %s could not be issued (%s)", payment_id, type(exc).__name__)
 
+    if not delivered:
+        await payment_dal.fail_invoice_creation(
+            session, payment_id, claim,
+            status="pending_2328_unknown" if uncertain else "failed_creation",
+        )
     try:
-        await safe_edit_text(callback.message, get_text("error_payment_gateway"))
+        if delivered:
+            await callback.answer()
+        else:
+            await callback.answer(get_text("error_payment_gateway"), show_alert=True)
     except Exception as exc:
-        logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_2328.py: %s", exc)
-    try:
-        await callback.answer(get_text("error_payment_gateway"), show_alert=True)
-    except Exception as exc:
-        logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_2328.py: %s", exc)
+        logging.debug("Could not acknowledge invoice callback: %s", type(exc).__name__)

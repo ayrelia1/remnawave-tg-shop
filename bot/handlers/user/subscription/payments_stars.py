@@ -10,11 +10,13 @@ from bot.utils.message_helpers import safe_edit_text
 from bot.services.panel_api_service import PanelApiService
 from bot.services.stars_service import StarsService
 from bot.handlers.user.subscription.payments_subscription import (
+    answer_stale_offer,
     ensure_panel_available_or_alert,
     parse_simple_offer,
     offer_back_callback,
 )
 from config.settings import Settings
+from db.dal import payment_dal
 from bot.constants.premium_emoji import PREMIUM_EMOJI_BACK, PREMIUM_EMOJI_CANCEL
 
 router = Router(name="user_subscription_payments_stars_router")
@@ -73,26 +75,34 @@ async def pay_stars_callback_handler(
         else get_text("payment_description_subscription", months=int(months))
     )
 
-    payment_db_id = await stars_service.create_invoice(
-        session=session,
-        user_id=user_id,
-        months=months,
-        stars_price=stars_price,
-        description=payment_description,
-        sale_mode=sale_mode,
-        promo_code_service=promo_code_service,
-        device_limit=devices,
-    )
+    try:
+        payment_db_id = await stars_service.create_invoice(
+            session=session,
+            user_id=user_id,
+            months=months,
+            stars_price=stars_price,
+            description=payment_description,
+            sale_mode=sale_mode,
+            promo_code_service=promo_code_service,
+            device_limit=devices,
+            discount_note=get_text("discount_stars_description"),
+        )
+    except payment_dal.CheckoutOfferChanged:
+        await answer_stale_offer(callback, get_text)
+        return
 
     if payment_db_id:
+        payment = await payment_dal.get_payment_by_db_id(session, payment_db_id)
+        discounted = bool(payment and payment.discount_applied)
+        discount_note = "\n\n" + get_text("discount_invoice_used") if discounted else ""
         try:
             await safe_edit_text(callback.message, 
                 get_text(
                     "payment_invoice_sent_message_traffic" if sale_mode == "lte_topup" else "payment_invoice_sent_message",
                     months=int(months),
                     traffic_gb=human_value,
-                ),
-                reply_markup=InlineKeyboardMarkup(
+                ) + discount_note,
+                reply_markup=None if discounted else InlineKeyboardMarkup(
                     inline_keyboard=[
                         [
                             InlineKeyboardButton(

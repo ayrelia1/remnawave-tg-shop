@@ -1031,7 +1031,7 @@ class Settings(BaseSettings):
 
     DISCOUNT_PROMO_PAYMENT_TIMEOUT_MINUTES: int = Field(
         default=10,
-        description="How long a discount promo reservation is kept before user payment",
+        description="Minutes to create an invoice before the discount reservation expires",
     )
 
     # Auto sync with panel

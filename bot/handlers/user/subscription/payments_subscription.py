@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.keyboards.inline.user_keyboards import (
     get_payment_method_keyboard,
+    get_payment_url_keyboard,
     get_tariff_switch_confirm_keyboard,
 )
 from bot.middlewares.i18n import JsonI18n
@@ -130,6 +131,39 @@ async def ensure_panel_available_or_alert(
     return True
 
 
+async def answer_stale_offer(callback: types.CallbackQuery, get_text: Callable) -> None:
+    """Never replace a payment link when another click has already claimed the offer."""
+    try:
+        await callback.answer(get_text("payment_offer_changed"))
+    except Exception as exc:
+        logging.debug("Could not acknowledge stale checkout: %s", exc)
+
+
+async def deliver_payment_link(
+    message: types.Message, url: str, current_lang: str, i18n: JsonI18n, get_text: Callable,
+    *, back_callback: str, discounted: bool, sale_mode: str, months: float,
+    prefix: str = "",
+) -> bool:
+    if not url or not isinstance(url, str) or not url.strip():
+        return False
+    text = prefix + get_text(
+        "payment_link_message_traffic" if sale_mode == "lte_topup" else "payment_link_message",
+        months=int(months), traffic_gb=_format_units(months),
+    )
+    if discounted:
+        text += "\n\n" + get_text("discount_invoice_used")
+    keyboard = get_payment_url_keyboard(
+        url, current_lang, i18n, back_callback=back_callback, discounted=discounted,
+        back_text_key="back_to_payment_methods_button",
+    )
+    try:
+        return await safe_edit_text(message, text, reply_markup=keyboard)
+    except Exception:
+        # A transport error during the first edit bypasses safe_edit_text's caption fallback.
+        await message.answer(text, reply_markup=keyboard, disable_web_page_preview=False)
+        return True
+
+
 async def resolve_fiat_offer_price_for_user(
     session: AsyncSession,
     settings: Settings,
@@ -237,6 +271,7 @@ async def _show_payment_methods_screen(
 
     text_content = get_text("choose_payment_method_traffic") if traffic_mode else get_text("choose_payment_method")
     if discount_text:
+        discount_text += "\n\n" + get_text("discount_invoice_warning")
         text_content = f"{discount_text}\n\n{text_content}"
 
     reply_markup = get_payment_method_keyboard(
